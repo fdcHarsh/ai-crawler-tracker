@@ -44,7 +44,7 @@ You need a Cloudflare account with your site(s) on it (the Free plan works), Nod
 1. **Get the code.**
 
    ```sh
-   git clone https://github.com/OWNER/ai-crawler-tracker.git
+   git clone https://github.com/fdcHarsh/ai-crawler-tracker.git
    cd ai-crawler-tracker
    npm install
    npx wrangler login
