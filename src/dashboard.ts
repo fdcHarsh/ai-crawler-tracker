@@ -46,14 +46,15 @@ const shortDay = (day: string) => {
 };
 
 // Change from the period before, from the average per collected day, and
-// only when both periods were collected on most of their days. Without
-// that, a period that is mostly missing would look like growth.
-export type Compare = { ok: boolean; curDays: number; prevDays: number };
+// only when both periods were read in full on most of their days. Without
+// that, a period that is mostly missing, counted low or still holding old
+// figures would look like growth or decline.
+export type Compare = { ok: boolean; need: number; curDays: number; prevDays: number; curFull: number; prevFull: number };
 export const MIN_COVERAGE = 0.8;
 
-export function compareOf(days: number, curDays: number, prevDays: number): Compare {
+export function compareOf(days: number, curDays: number, prevDays: number, curFull = curDays, prevFull = prevDays): Compare {
   const need = Math.ceil(days * MIN_COVERAGE);
-  return { ok: curDays >= need && prevDays >= need, curDays, prevDays };
+  return { ok: curFull >= need && prevFull >= need, need, curDays, prevDays, curFull, prevFull };
 }
 
 function change(now: number, before: number | undefined, c: Compare): Html | string {
@@ -110,7 +111,7 @@ export async function crawlersBody(db: D1Database, v: CrawlerView, configured: b
     botCoverage(db, v.site, w.from, w.to),
     botCoverage(db, v.site, w.prevFrom, w.prevTo),
   ]);
-  const c = compareOf(v.days, cover.collected.length, prevCover.collected.length);
+  const c = compareOf(v.days, cover.collected.length, prevCover.collected.length, cover.full.length, prevCover.full.length);
   const sum = (k: "real" | "verified" | "read" | "blocked" | "denied" | "fake", list: BotTotal[]) => list.reduce((a, r) => a + (r[k] ?? 0), 0);
   const stat = (n: number, label: string, small: Html | string) => html`<div class="stat"><b>${num(n)}</b><span>${label}</span><small>${small}</small></div>`;
   const byDay = new Map(days.map((d) => [d.day, d]));
@@ -124,13 +125,14 @@ export async function crawlersBody(db: D1Database, v: CrawlerView, configured: b
       ? html`<p class="notice" role="status">Collecting has started. The last 30 days are read from Cloudflare over the next few hours.</p>`
       : "";
   const short = cover.short.length
-    ? html`<p class="notice" role="status">On ${cover.short.length === 1 ? "one day" : `${num(cover.short.length)} days`} in this period (${cover.short.map(shortDay).join(", ")}) bots sent more different requests in an hour than Cloudflare reports at once, so those days are counted low.</p>`
+    ? html`<p class="notice" role="status">On ${cover.short.length === 1 ? "one day" : `${num(cover.short.length)} days`} in this period (${cover.short.map(shortDay).join(", ")}) not every request could be read from Cloudflare (too many different requests in an hour, or the run's calls ran out), so those days are counted low. Days cut short by calls are read again while Cloudflare still has them.</p>`
     : "";
-  const gaps = cover.days && cover.collected.length < v.days
-    ? html`<p class="help">Collected on ${num(cover.collected.length)} of the ${num(v.days)} days in this period${c.ok ? "" : ", too few to compare with the period before"}. Days not collected are shown as gaps, not as zero.</p>`
-    : !c.ok && cover.days
-      ? html`<p class="help">The period before was collected on ${num(prevCover.collected.length)} of its ${num(v.days)} days, too few to compare with.</p>`
-      : "";
+  const stale = cover.stale.length
+    ? html`<p class="notice" role="status">${cover.stale.length === 1 ? "One day" : `${num(cover.stale.length)} days`} in this period still ${cover.stale.length === 1 ? "shows" : "show"} figures collected before the upgrade, with verified and refused by site at zero. They are being read again from Cloudflare.</p>`
+    : "";
+  const gaps = cover.days
+    ? html`${cover.collected.length < v.days ? html`<p class="help">Collected on ${num(cover.collected.length)} of the ${num(v.days)} days in this period. Days not collected are shown as gaps, not as zero.</p>` : ""}${c.ok ? "" : html`<p class="help">Change is not shown: it needs ${num(c.need)} days read in full in this period (there are ${num(c.curFull)}) and in the one before (${num(c.prevFull)}).</p>`}`
+    : "";
   const total = sum("real", rows);
   const verified = sum("verified", rows);
   const coverage = cover.first ? html`<p class="help">Collected for ${num(cover.days)} days, ${shortDay(cover.first)} to ${shortDay(cover.last ?? cover.first)}. Times are UTC days.</p>` : "";
@@ -138,6 +140,7 @@ export async function crawlersBody(db: D1Database, v: CrawlerView, configured: b
 <p class="lede">Which bots visited ${v.site}, how many pages they read and what was refused them. Visits are verified against the addresses each crawler's operator publishes where there is a list. The numbers are read from Cloudflare each day, including requests Cloudflare stops before they reach the site, and are Cloudflare's estimates from samples, so small numbers are rough. A crawler reading a page does not show that the page was indexed, quoted or used by an AI.</p>
 ${status}
 ${short}
+${stale}
 ${tabs(v)}
 ${gaps}
 <div class="stats">

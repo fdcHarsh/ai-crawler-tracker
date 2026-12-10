@@ -3,11 +3,14 @@
 import { describe, expect, it } from "vitest";
 import { teamOrigin, verifyAccess } from "../src/access";
 import { loadNets } from "../src/classify";
-import { botCoverage, botTotals, collectBotVisits, ensureSchema, MORE_OTHER_BOTS, stoppedByCloudflare, tallyDay } from "../src/collect";
+import { botCoverage, botTotals, collectBotVisits, ensureSchema, MORE_OTHER_BOTS, SCHEMA_VERSION, stoppedByCloudflare, tallyDay } from "../src/collect";
 import { parseLimits, parseSites } from "../src/config";
 import { compareOf, crawlerView, crawlersBody } from "../src/dashboard";
 import { guard, type Env } from "../src/index";
 import { sqliteD1 } from "./sqlite-d1";
+
+// The same database under a new handle, so ensureSchema runs again.
+const sqliteD1Wrap = (d1: D1Database) => ({ prepare: d1.prepare.bind(d1), batch: d1.batch.bind(d1) }) as unknown as D1Database;
 
 const enc = (o: unknown) => Buffer.from(typeof o === "string" ? o : JSON.stringify(o)).toString("base64url");
 
@@ -150,12 +153,17 @@ describe("schema upgrade", () => {
     db.prepare("INSERT INTO bot_runs VALUES ('example.com', ?, 0, 1, 0)").run(kept);
     db.prepare("INSERT INTO bot_daily VALUES ('example.com', ?, 'GPTBot', 'OpenAI', 'ai-training', 1, 7, 7, 7, 0, 0, 0, 0)").run(kept);
     await ensureSchema(d1);
-    // Days Cloudflare still has are read again for the new columns, and
-    // their old figures go until then, so they show as gaps, not as counts.
-    const days = (t: string) => db.prepare(`SELECT day FROM ${t}`).all().map((r) => (r as { day: string }).day);
-    expect(days("bot_runs")).toEqual(["2020-01-01", kept]);
-    expect(days("bot_daily")).toEqual(["2020-01-01", kept]);
-    expect(days("bot_pages")).toEqual([]);
+    // Nothing is deleted. Days Cloudflare still has are marked to be read
+    // again for the new columns; older ones stay complete.
+    const days = (t: string) => db.prepare(`SELECT day FROM ${t} ORDER BY day`).all().map((r) => (r as { day: string }).day);
+    expect(days("bot_runs")).toEqual(["2020-01-01", kept, recent]);
+    expect(days("bot_daily")).toEqual(["2020-01-01", kept, recent]);
+    expect(days("bot_pages")).toEqual([recent]);
+    const states = db.prepare("SELECT day, state FROM bot_runs ORDER BY day").all().map((r) => (r as { state: string }).state);
+    expect(states).toEqual(["complete", "complete", "stale"]);
+    expect(db.prepare("SELECT value FROM tracker_meta WHERE key = 'schema_version'").get()).toEqual({ value: String(SCHEMA_VERSION) });
+    // A second upgrade finds the version and does nothing.
+    await ensureSchema(sqliteD1Wrap(d1));
     const rows = await botTotals(d1, "example.com", "2020-01-01", "2020-01-01", ["ai-training"]);
     expect(rows[0]).toMatchObject({ bot: "GPTBot", real: 5, verified: 0, denied: 0 });
   });
@@ -175,7 +183,7 @@ describe("coverage", () => {
     // 30 days now at 20 a day; only 5 days collected before, also at 20.
     const add = (day: string) => {
       db.prepare("INSERT INTO bot_daily (site, day, bot, operator, kind, checked, requests, real, read, blocked, redirected, not_found, fake, verified, denied) VALUES ('example.com', ?, 'OAI-SearchBot', 'OpenAI', 'ai-search', 1, 20, 20, 20, 0, 0, 0, 0, 20, 0)").run(day);
-      db.prepare("INSERT INTO bot_runs VALUES ('example.com', ?, 0, 1, 0)").run(day);
+      db.prepare("INSERT INTO bot_runs (site, day, at, groups, truncated) VALUES ('example.com', ?, 0, 1, 0)").run(day);
     };
     for (let i = 1; i <= 30; i++) if (i !== 3) add(new Date(now - i * 86_400_000).toISOString().slice(0, 10));
     for (let i = 31; i <= 35; i++) add(new Date(now - i * 86_400_000).toISOString().slice(0, 10));
@@ -206,5 +214,73 @@ describe("Access team name", () => {
     const t0 = Date.now();
     expect(() => teamOrigin("/".repeat(100_000))).toThrow();
     expect(Date.now() - t0).toBeLessThan(500);
+  });
+});
+
+describe("days read again", () => {
+  const now = Date.parse("2026-12-09T03:00:00Z");
+  const day = "2026-11-20";
+  const oneBot = [{ count: 6, dimensions: { userAgent: "Mozilla/5.0 (compatible; Meta-WebIndexer/1.0)", edgeResponseStatus: 200, clientRequestHTTPHost: "example.com", clientRequestPath: "/a" } }];
+  const cloudflare = (answer: () => Response) =>
+    (async (input: RequestInfo | URL) => (String(input).includes("graphql") ? answer() : Response.json({ prefixes: [{ ipv4Prefix: "1.1.1.0/24" }] }))) as typeof fetch;
+  const ok = cloudflare(() => Response.json({ data: { viewer: { zones: [{ httpRequestsAdaptiveGroups: oneBot }] } }, errors: null }));
+  const down = cloudflare(() => Response.json({ data: null, errors: [{ message: "Authentication error" }] }, { status: 403 }));
+  const sites = parseSites([{ host: "example.com", zone: "a".repeat(32) }]);
+
+  async function upgraded() {
+    const { d1, db } = sqliteD1();
+    db.exec("CREATE TABLE bot_daily (site TEXT NOT NULL, day TEXT NOT NULL, bot TEXT NOT NULL, operator TEXT NOT NULL, kind TEXT NOT NULL, checked INTEGER NOT NULL, requests INTEGER NOT NULL, real INTEGER NOT NULL, read INTEGER NOT NULL, blocked INTEGER NOT NULL, redirected INTEGER NOT NULL, not_found INTEGER NOT NULL, fake INTEGER NOT NULL, PRIMARY KEY (site, day, bot)) WITHOUT ROWID");
+    db.exec("CREATE TABLE bot_runs (site TEXT NOT NULL, day TEXT NOT NULL, at INTEGER NOT NULL, groups INTEGER NOT NULL, truncated INTEGER NOT NULL, PRIMARY KEY (site, day)) WITHOUT ROWID");
+    // Every day Cloudflare holds was collected by 0.1.0.
+    for (let i = 1; i <= 30; i++) {
+      const d = new Date(Date.now() - i * 86_400_000).toISOString().slice(0, 10);
+      db.prepare("INSERT INTO bot_runs VALUES ('example.com', ?, 0, 1, 0)").run(d);
+    }
+    db.prepare("INSERT OR IGNORE INTO bot_runs VALUES ('example.com', ?, 0, 1, 0)").run(day);
+    db.prepare("INSERT INTO bot_daily VALUES ('example.com', ?, 'Meta-WebIndexer', 'Meta', 'ai-search', 0, 9, 9, 9, 0, 0, 0, 0)").run(day);
+    await ensureSchema(d1);
+    return { d1, db };
+  }
+  const state = (db: ReturnType<typeof sqliteD1>["db"], d: string) => (db.prepare("SELECT state FROM bot_runs WHERE day = ?").get(d) as { state: string } | undefined)?.state;
+
+  it("keeps a stale day's old figures until it is read again, then replaces them", async () => {
+    const { d1, db } = await upgraded();
+    expect(state(db, day)).toBe("stale");
+    await expect(collectBotVisits(sites, { CF_ANALYTICS_TOKEN: "t" }, d1, now, down)).rejects.toThrow(/Authentication error/);
+    expect((await botTotals(d1, "example.com", day, day, ["ai-search"]))[0]).toMatchObject({ real: 9 });
+    expect(state(db, day)).toBe("stale");
+    await collectBotVisits(sites, { CF_ANALYTICS_TOKEN: "t" }, d1, now, ok, { ...parseLimits({}), daysPerRun: 30 });
+    expect((await botTotals(d1, "example.com", day, day, ["ai-search"]))[0]).toMatchObject({ real: 6 });
+    expect(state(db, day)).toBe("complete");
+  });
+
+  it("reads a day cut short by calls again later, and leaves it be while it cannot be read in full", async () => {
+    const { d1, db } = sqliteD1();
+    let full = true;
+    const rows = Array.from({ length: 10_000 }, (_, i) => ({ count: 1, dimensions: { userAgent: "Mozilla/5.0 (compatible; Meta-WebIndexer/1.0)", edgeResponseStatus: 200, clientRequestHTTPHost: "example.com", clientRequestPath: `/p${i}` } }));
+    const busy = cloudflare(() => Response.json({ data: { viewer: { zones: [{ httpRequestsAdaptiveGroups: full ? rows : oneBot }] } }, errors: null }));
+    const limits = { ...parseLimits({}), callsPerRun: 4, daysPerRun: 1 };
+    const r = await collectBotVisits(sites, { CF_ANALYTICS_TOKEN: "t" }, d1, now, busy, limits);
+    const first = r.read[0].split(" ")[1];
+    expect(state(db, first)).toBe("partial");
+    // Every day is read once; the partial one is tried again after RETRY_MS.
+    const fill = db.prepare("INSERT OR IGNORE INTO bot_runs (site, day, at, groups, truncated) VALUES ('example.com', ?, ?, 0, 0)");
+    for (let i = 1; i <= 30; i++) fill.run(new Date(now - i * 86_400_000).toISOString().slice(0, 10), now);
+    const soon = await collectBotVisits(sites, { CF_ANALYTICS_TOKEN: "t" }, d1, now + 3_600_000, busy, limits);
+    expect(soon.read).toEqual([]);
+    // Still too busy for a whole share: it stays partial, and waits again.
+    const later = now + 7 * 3_600_000;
+    expect((await collectBotVisits(sites, { CF_ANALYTICS_TOKEN: "t" }, d1, later, busy, limits)).read).toEqual([]);
+    expect(state(db, first)).toBe("partial");
+    expect((db.prepare("SELECT at FROM bot_runs WHERE day = ?").get(first) as { at: number }).at).toBe(later);
+    full = false;
+    const done = await collectBotVisits(sites, { CF_ANALYTICS_TOKEN: "t" }, d1, later + 7 * 3_600_000, busy, limits);
+    expect(done.read).toEqual([`example.com ${first}`]);
+    expect(state(db, first)).toBe("complete");
+  });
+
+  it("compares periods only on days read in full", () => {
+    expect(compareOf(30, 30, 30, 20, 30).ok).toBe(false);
+    expect(compareOf(30, 30, 30, 24, 24).ok).toBe(true);
   });
 });

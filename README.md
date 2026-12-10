@@ -41,7 +41,7 @@ Every request under a crawler's name is one of:
 | **Refused by site** | 401 or 403 that did not come from a Cloudflare rule: your server, application or another firewall. |
 | **Redirected**, **Not found** | 3xx, and 404 or 410. |
 
-**Change** against the period before is the average per collected day, and is shown only when both periods were collected on at least 80% of their days. Days not collected show as gaps in the chart, never as zero.
+**Change** against the period before is the average per collected day, and is shown only when both periods were read in full on at least 80% of their days. Days counted low, or still holding figures from before an upgrade, do not count toward that. Days not collected show as gaps in the chart, never as zero.
 
 ### What a crawler visit does not tell you
 
@@ -58,7 +58,7 @@ Cloudflare GraphQL analytics ──(hourly cron)──> Worker ──> D1 (bot_d
 
 - **Two queries per day per site.** One asks for every request whose user agent matches a known crawler or a generic bot word (`bot`, `crawl`, `spider`, `indexer`, `fetcher`). The second asks again, with client IPs, for the crawlers whose operators publish address lists, so each visit can be checked. IPs are used in memory and never stored.
 - **Crawler list.** [`src/known-bots.json`](src/known-bots.json) holds about 80 crawlers with their operator, kind and address lists, plus the scanner path rules. First match wins. Add your own; entries with kind `own` (your own tools) are left out of every count. Unknown bots are counted as `Other: <name>`, at most 50 names a day.
-- **Busy days.** Cloudflare returns at most 10,000 groups per answer. A full answer is asked again in halves, down to one hour. If an hour is still full, the day is kept and marked "counted low" on the dashboard.
+- **Busy days.** Cloudflare returns at most 10,000 groups per answer. A full answer is asked again in halves, down to one hour. If an hour is still full, the day is kept and marked "counted low" on the dashboard. A day cut short because the run's calls ran out is also marked counted low, and read again later while Cloudflare still has it; it is replaced only by a full read.
 - **Catching up.** The tracker remembers which days it has read. On first deploy it backfills the last 30 days, a few days per site per hour, and it catches up after an outage while Cloudflare still has the data. All sites share one budget of Cloudflare calls per run (`MAX_ANALYTICS_CALLS_PER_RUN`), split equally and never exceeded. A day needs at least two calls, so with more sites than the budget gives two calls each, the rest wait for a later run; each run starts where the last one stopped.
 - **Failures.** A site whose token fails does not stop the others. The run is marked failed in the Worker logs, and the day is read again next hour.
 
@@ -81,7 +81,7 @@ You need a Cloudflare account with your site(s) on it, Node.js 22.5 or later, an
    npx wrangler d1 create ai-crawler-tracker
    ```
 
-   The tables are created (and upgraded) on first use. [`schema.sql`](schema.sql) has them if you prefer to create them yourself.
+   The tables are created (and upgraded) on first use. An upgrade deletes nothing: days that need new figures are read again from Cloudflare and keep their old ones until then. [`schema.sql`](schema.sql) has them if you prefer to create them yourself.
 
 3. **List your sites** in `wrangler.jsonc` under `vars.SITES`. The zone id is on each site's Overview page in the Cloudflare dashboard (right-hand column, "Zone ID").
 

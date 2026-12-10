@@ -7,8 +7,12 @@
 // and stores per day:
 //   bot_daily  each crawler's visits, pages read, stopped and suspicious
 //   bot_pages  the pages each crawler read or was refused (PAGES_KEEP_DAYS)
-//   bot_runs   which days are done, so a missed hour or a new site is caught
-//              up, oldest day first, while Cloudflare still has it
+//   bot_runs   which days are read, so a missed hour or a new site is caught
+//              up, oldest day first, while Cloudflare still has it. A day is
+//              complete; partial (the run's calls ran out, so it is read
+//              again later); or stale (collected before an upgrade that
+//              added figures, so it is read again, its old figures kept
+//              until then)
 // Each site needs an API token that can read its zone's analytics, kept as
 // a Worker secret (see config.ts). A site without one is skipped.
 //
@@ -43,6 +47,8 @@ const OTHER_BOTS_PER_DAY = 50;
 export const MORE_OTHER_BOTS = "Other: (more bots)";
 export const ASSETS_PATH = "(images, scripts and styles)";
 export const OTHER_PAGES_PATH = "(other pages)";
+// A partial or stale day is tried again at most this often.
+const RETRY_MS = 6 * HOUR_MS;
 // Statements per D1 batch.
 const BATCH = 200;
 const CALL_TIMEOUT_MS = 25_000;
@@ -52,11 +58,14 @@ const CALL_TIMEOUT_MS = 25_000;
 const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS bot_daily (site TEXT NOT NULL, day TEXT NOT NULL, bot TEXT NOT NULL, operator TEXT NOT NULL, kind TEXT NOT NULL, checked INTEGER NOT NULL, requests INTEGER NOT NULL, real INTEGER NOT NULL, read INTEGER NOT NULL, blocked INTEGER NOT NULL, redirected INTEGER NOT NULL, not_found INTEGER NOT NULL, fake INTEGER NOT NULL, verified INTEGER NOT NULL DEFAULT 0, denied INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (site, day, bot)) WITHOUT ROWID",
   "CREATE TABLE IF NOT EXISTS bot_pages (site TEXT NOT NULL, day TEXT NOT NULL, bot TEXT NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL, read INTEGER NOT NULL, blocked INTEGER NOT NULL, other INTEGER NOT NULL, PRIMARY KEY (site, day, bot, path)) WITHOUT ROWID",
-  "CREATE TABLE IF NOT EXISTS bot_runs (site TEXT NOT NULL, day TEXT NOT NULL, at INTEGER NOT NULL, groups INTEGER NOT NULL, truncated INTEGER NOT NULL, PRIMARY KEY (site, day)) WITHOUT ROWID",
+  "CREATE TABLE IF NOT EXISTS bot_runs (site TEXT NOT NULL, day TEXT NOT NULL, at INTEGER NOT NULL, groups INTEGER NOT NULL, truncated INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'complete', PRIMARY KEY (site, day)) WITHOUT ROWID",
   "CREATE INDEX IF NOT EXISTS bot_pages_day ON bot_pages (day)",
+  "CREATE TABLE IF NOT EXISTS tracker_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID",
 ];
+// 1: 0.1.0. 2: 0.1.1, with verified and denied, and day states.
+export const SCHEMA_VERSION = 2;
 // Columns added after 0.1.0, for databases made by it.
-const ADDED = [
+const ADDED_DAILY = [
   ["verified", "ALTER TABLE bot_daily ADD COLUMN verified INTEGER NOT NULL DEFAULT 0"],
   ["denied", "ALTER TABLE bot_daily ADD COLUMN denied INTEGER NOT NULL DEFAULT 0"],
 ] as const;
@@ -78,28 +87,39 @@ export function ensureSchema(db: D1Database): Promise<void> {
   return p;
 }
 
+async function schemaVersion(db: D1Database): Promise<number> {
+  const r = await db.prepare("SELECT value FROM tracker_meta WHERE key = 'schema_version'").first<{ value: string }>();
+  return Number(r?.value ?? 0);
+}
+
+async function columns(db: D1Database, table: string): Promise<Set<string>> {
+  const r = await db.prepare(`PRAGMA table_info(${table})`).all<{ name: string }>();
+  return new Set((r.results ?? []).map((c) => c.name));
+}
+
+// Brings the tables up to SCHEMA_VERSION in one batch, which D1 runs as one
+// transaction: an upgrade cut short leaves the database as it was. No rows
+// are deleted. Days that 0.1.0 collected and Cloudflare still holds are
+// marked stale, to be read again for the new figures; until they are, their
+// old figures stay, so a day that cannot be read again loses nothing.
 async function upgrade(db: D1Database): Promise<void> {
   await db.batch(SCHEMA.map((sql) => db.prepare(sql)));
-  const cols = await db.prepare("PRAGMA table_info(bot_daily)").all<{ name: string }>();
-  const have = new Set((cols.results ?? []).map((c) => c.name));
-  const missing = ADDED.filter(([c]) => !have.has(c));
-  if (!missing.length) return;
-  for (const [, sql] of missing) {
-    try {
-      await db.prepare(sql).run();
-    } catch (e) {
-      // Another isolate added it first.
-      if (!/duplicate column/i.test(String(e))) throw e;
-    }
-  }
-  // Days Cloudflare still holds are read again, so they get the new
-  // columns; older days keep zeros there. Their old rows go too, in one
-  // step, so the page counts them as not yet collected (a gap) rather than
-  // adding up old figures against fewer collected days.
-  // Only days the collector will read again: older rows stay as they are.
+  if ((await schemaVersion(db)) >= SCHEMA_VERSION) return;
+  const daily = await columns(db, "bot_daily");
+  const runs = await columns(db, "bot_runs");
+  const steps: D1PreparedStatement[] = [];
+  for (const [c, sql] of ADDED_DAILY) if (!daily.has(c)) steps.push(db.prepare(sql));
+  if (!runs.has("state")) steps.push(db.prepare("ALTER TABLE bot_runs ADD COLUMN state TEXT NOT NULL DEFAULT 'complete'"));
   const from = daysToRead(Date.now())[0];
-  if (!from) return;
-  await db.batch(["bot_daily", "bot_pages", "bot_runs"].map((t) => db.prepare(`DELETE FROM ${t} WHERE day >= ?`).bind(from)));
+  if (!daily.has("verified") && from) steps.push(db.prepare("UPDATE bot_runs SET state = 'stale' WHERE day >= ?1").bind(from));
+  steps.push(db.prepare("INSERT OR REPLACE INTO tracker_meta (key, value) VALUES ('schema_version', ?1)").bind(String(SCHEMA_VERSION)));
+  try {
+    await db.batch(steps);
+  } catch (e) {
+    // Another isolate upgraded first.
+    if (/duplicate column/i.test(String(e)) && (await schemaVersion(db)) >= SCHEMA_VERSION) return;
+    throw e;
+  }
 }
 
 const dayOf = (ms: number) => new Date(ms).toISOString().slice(0, 10);
@@ -152,7 +172,10 @@ export const stoppedByCloudflare = (action: string | undefined): boolean => !!ac
 type PageTally = { read: number; blocked: number; other: number };
 type Tally = { bot: Bot; checked: boolean; requests: number; verified: number; real: number; read: number; blocked: number; denied: number; redirected: number; notFound: number; fake: number; pages: Map<string, PageTally> };
 
-export type DayResult = { daily: Tally[]; groups: number; truncated: boolean };
+// `truncated`: the day is counted low. `cut`: because the run's calls ran
+// out, so it can be read in full later (otherwise an hour was still full,
+// which reading again does not change).
+export type DayResult = { daily: Tally[]; groups: number; truncated: boolean; cut: boolean };
 
 const newTally = (bot: Bot): Tally => ({ bot, checked: !!bot.ips?.length, requests: 0, verified: 0, real: 0, read: 0, blocked: 0, denied: 0, redirected: 0, notFound: 0, fake: 0, pages: new Map() });
 
@@ -237,26 +260,28 @@ const iso = (ms: number) => new Date(ms).toISOString().replace(".000", "");
 
 // Every group in [from, to). Cloudflare answers at most ROW_LIMIT groups, so
 // a full answer is asked again in two halves until each half fits or is an
-// hour; `truncated` says an hour was still full and the day is undercounted.
-async function allGroups(token: string, zone: string, filter: Record<string, unknown>, from: number, to: number, withIp: boolean, fetchImpl: typeof fetch, budget: Budget): Promise<{ rows: Group[]; truncated: boolean }> {
+// hour; `truncated` says an hour was still full, or (`cut`) the calls ran
+// out, and the day is undercounted.
+type Part = { rows: Group[]; truncated: boolean; cut: boolean };
+async function allGroups(token: string, zone: string, filter: Record<string, unknown>, from: number, to: number, withIp: boolean, fetchImpl: typeof fetch, budget: Budget): Promise<Part> {
   const limit = budget.limit - budget.keep;
   if (budget.calls >= limit) {
-    if (budget.mayCut) return { rows: [], truncated: true };
+    if (budget.mayCut) return { rows: [], truncated: true, cut: true };
     throw new OutOfCalls();
   }
   budget.calls++;
   const rows = await groups(token, zone, { ...filter, datetime_geq: iso(from), datetime_lt: iso(to) }, withIp, fetchImpl);
-  if (rows.length < ROW_LIMIT) return { rows, truncated: false };
-  if (to - from <= MIN_WINDOW_MS) return { rows, truncated: true };
+  if (rows.length < ROW_LIMIT) return { rows, truncated: false, cut: false };
+  if (to - from <= MIN_WINDOW_MS) return { rows, truncated: true, cut: false };
   // Two more calls at least; without them, the answer so far is all there is.
   if (budget.calls + 2 > limit) {
-    if (budget.mayCut) return { rows, truncated: true };
+    if (budget.mayCut) return { rows, truncated: true, cut: true };
     throw new OutOfCalls();
   }
   const mid = from + Math.ceil((to - from) / 2 / MIN_WINDOW_MS) * MIN_WINDOW_MS;
   const a = await allGroups(token, zone, filter, from, mid, withIp, fetchImpl, budget);
   const b = await allGroups(token, zone, filter, mid, to, withIp, fetchImpl, budget);
-  return { rows: [...a.rows, ...b.rows], truncated: a.truncated || b.truncated };
+  return { rows: [...a.rows, ...b.rows], truncated: a.truncated || b.truncated, cut: a.cut || b.cut };
 }
 
 async function readDay(token: string, s: Site, day: string, nets: Awaited<ReturnType<typeof loadNets>>, fetchImpl: typeof fetch, budget: Budget): Promise<DayResult> {
@@ -267,11 +292,14 @@ async function readDay(token: string, s: Site, day: string, nets: Awaited<Return
   budget.keep = 0;
   const checked = await allGroups(token, s.zone, { ...base, OR: CHECKED_FILTERS.map((p) => ({ userAgent_like: p })) }, from, from + DAY_MS, true, fetchImpl, budget);
   const tally = tallyDay(s.site, plain.rows, checked.rows, nets);
-  return { daily: [...tally.values()], groups: plain.rows.length + checked.rows.length, truncated: plain.truncated || checked.truncated };
+  return { daily: [...tally.values()], groups: plain.rows.length + checked.rows.length, truncated: plain.truncated || checked.truncated, cut: plain.cut || checked.cut };
 }
 
 function statements(db: D1Database, site: BotSite, day: string, r: DayResult, at: number, pagesPerBot: number): D1PreparedStatement[] {
+  // The day stops counting as read until its last line is in: a write cut
+  // short leaves a gap that the next run fills, not half a day.
   const out: D1PreparedStatement[] = [
+    db.prepare("DELETE FROM bot_runs WHERE site = ?1 AND day = ?2").bind(site, day),
     db.prepare("DELETE FROM bot_daily WHERE site = ?1 AND day = ?2").bind(site, day),
     db.prepare("DELETE FROM bot_pages WHERE site = ?1 AND day = ?2").bind(site, day),
   ];
@@ -293,7 +321,7 @@ function statements(db: D1Database, site: BotSite, day: string, r: DayResult, at
       );
     }
   }
-  out.push(db.prepare("INSERT OR REPLACE INTO bot_runs (site, day, at, groups, truncated) VALUES (?1, ?2, ?3, ?4, ?5)").bind(site, day, at, r.groups, r.truncated ? 1 : 0));
+  out.push(db.prepare("INSERT OR REPLACE INTO bot_runs (site, day, at, groups, truncated, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6)").bind(site, day, at, r.groups, r.truncated ? 1 : 0, r.cut ? "partial" : "complete"));
   return out;
 }
 
@@ -348,19 +376,30 @@ export async function collectBotVisits(sites: readonly Site[], env: BotsEnv, db:
 }
 
 async function collectSite(s: Site, token: string, db: D1Database, wanted: string[], now: number, fetchImpl: typeof fetch, budget: Budget, fullShare: boolean, getNets: () => Promise<Awaited<ReturnType<typeof loadNets>>>, result: CollectResult, limits: Limits): Promise<void> {
-  const rows = await db.prepare("SELECT day FROM bot_runs WHERE site = ?1 AND day >= ?2").bind(s.site, wanted[0] ?? "9999").all<{ day: string }>();
-  const done = new Set((rows.results ?? []).map((r) => r.day));
-  const missing = wanted.filter((d) => !done.has(d)).slice(0, limits.daysPerRun);
-  if (!missing.length) return;
+  const rows = await db.prepare("SELECT day, state, at FROM bot_runs WHERE site = ?1 AND day >= ?2").bind(s.site, wanted[0] ?? "9999").all<{ day: string; state: string; at: number }>();
+  const have = new Map((rows.results ?? []).map((r) => [r.day, r]));
+  // Missing days first; then partial and stale days, read again while
+  // Cloudflare still has them, at most every RETRY_MS. Those are replaced
+  // only by a full read: if the calls run out, they stay as they are.
+  const missing = wanted.filter((d) => !have.has(d)).map((day) => ({ day, again: false }));
+  const again = wanted.filter((d) => {
+    const r = have.get(d);
+    return !!r && r.state !== "complete" && now - r.at >= RETRY_MS;
+  }).map((day) => ({ day, again: true }));
+  const todo = [...missing, ...again].slice(0, limits.daysPerRun);
+  if (!todo.length) return;
   const nets = await getNets();
-  for (const [i, day] of missing.entries()) {
-    budget.mayCut = i === 0 && fullShare;
+  for (const [i, { day, again }] of todo.entries()) {
+    budget.mayCut = i === 0 && !again && fullShare;
+    const before = budget.calls;
     let r: DayResult;
     try {
       r = await readDay(token, s, day, nets, fetchImpl, budget);
     } catch (e) {
-      if (e instanceof OutOfCalls) break;
-      throw e;
+      if (!(e instanceof OutOfCalls)) throw e;
+      // A whole share was not enough: wait RETRY_MS before the next try.
+      if (again && before === 0) await db.prepare("UPDATE bot_runs SET at = ?3 WHERE site = ?1 AND day = ?2").bind(s.site, day, now).run();
+      break;
     }
     const all = statements(db, s.site, day, r, now, limits.pagesPerBot);
     // The day's lines go in batches; bot_runs is last, so a day cut short
@@ -410,16 +449,23 @@ export async function botPages(db: D1Database, site: BotSite, from: string, to: 
   return r.results ?? [];
 }
 
-export type BotCoverage = { days: number; first: string | null; last: string | null; lastAt: number | null; short: string[]; collected: string[] };
+export type BotCoverage = { days: number; first: string | null; last: string | null; lastAt: number | null; short: string[]; collected: string[]; full: string[]; stale: string[] };
 
-// Days collected in all, and in [from, to]: which ones, and which of those
-// Cloudflare could not give in full.
+// Days collected in all, and in [from, to]: which ones; which of those
+// Cloudflare could not give in full (short); which are complete and in full
+// (full); and which still hold figures from before an upgrade (stale).
 export async function botCoverage(db: D1Database, site: BotSite, from = "", to = "9999"): Promise<BotCoverage> {
   await ensureSchema(db);
   const r = await db.prepare("SELECT COUNT(*) AS days, MIN(day) AS first, MAX(day) AS last, MAX(at) AS lastAt FROM bot_runs WHERE site = ?1").bind(site).first<Omit<BotCoverage, "short" | "collected">>();
-  const s = await db.prepare("SELECT day, truncated FROM bot_runs WHERE site = ?1 AND day >= ?2 AND day <= ?3 ORDER BY day").bind(site, from, to).all<{ day: string; truncated: number }>();
+  const s = await db.prepare("SELECT day, truncated, state FROM bot_runs WHERE site = ?1 AND day >= ?2 AND day <= ?3 ORDER BY day").bind(site, from, to).all<{ day: string; truncated: number; state: string }>();
   const rows = s.results ?? [];
-  return { ...(r ?? { days: 0, first: null, last: null, lastAt: null }), short: rows.filter((x) => x.truncated).map((x) => x.day), collected: rows.map((x) => x.day) };
+  return {
+    ...(r ?? { days: 0, first: null, last: null, lastAt: null }),
+    short: rows.filter((x) => x.truncated).map((x) => x.day),
+    collected: rows.map((x) => x.day),
+    full: rows.filter((x) => !x.truncated && x.state === "complete").map((x) => x.day),
+    stale: rows.filter((x) => x.state === "stale").map((x) => x.day),
+  };
 }
 
 // Every day's line per crawler of these kinds, for the CSV download.
