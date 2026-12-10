@@ -1,7 +1,7 @@
 // Fixes from the 0.1.0 review: Access tokens, verification labels, budgets,
 // coverage, caps and the schema upgrade.
 import { describe, expect, it } from "vitest";
-import { verifyAccess } from "../src/access";
+import { teamOrigin, verifyAccess } from "../src/access";
 import { loadNets } from "../src/classify";
 import { botCoverage, botTotals, collectBotVisits, ensureSchema, MORE_OTHER_BOTS, stoppedByCloudflare, tallyDay } from "../src/collect";
 import { parseLimits, parseSites } from "../src/config";
@@ -177,5 +177,15 @@ describe("schema upgrade, at once", () => {
     db.exec("CREATE TABLE bot_daily (site TEXT NOT NULL, day TEXT NOT NULL, bot TEXT NOT NULL, operator TEXT NOT NULL, kind TEXT NOT NULL, checked INTEGER NOT NULL, requests INTEGER NOT NULL, real INTEGER NOT NULL, read INTEGER NOT NULL, blocked INTEGER NOT NULL, redirected INTEGER NOT NULL, not_found INTEGER NOT NULL, fake INTEGER NOT NULL, PRIMARY KEY (site, day, bot)) WITHOUT ROWID");
     const v = crawlerView(new URL("https://t.example/?days=30"), ["example.com"]);
     await expect(Promise.all([crawlersBody(d1, v, true), crawlersBody(d1, v, true)])).resolves.toHaveLength(2);
+  });
+});
+
+describe("Access team name", () => {
+  it("takes a team name, a host or a URL, and stays quick on odd input", () => {
+    expect(teamOrigin("myteam")).toBe("https://myteam.cloudflareaccess.com");
+    expect(teamOrigin("https://MyTeam.cloudflareaccess.com/cdn-cgi/access/certs")).toBe("https://myteam.cloudflareaccess.com");
+    const t0 = Date.now();
+    expect(() => teamOrigin("/".repeat(100_000))).toThrow();
+    expect(Date.now() - t0).toBeLessThan(500);
   });
 });

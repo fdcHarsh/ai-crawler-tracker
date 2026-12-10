@@ -17,7 +17,9 @@ const b64url = (s: string): Uint8Array => {
 const json = (s: string): Record<string, unknown> => JSON.parse(new TextDecoder().decode(b64url(s)));
 
 export function teamOrigin(team: string): string {
-  const t = team.trim().replace(/^https?:\/\//, "").replace(/\/.*$/, "").toLowerCase();
+  const bare = team.trim().replace(/^https?:\/\//, "");
+  const slash = bare.indexOf("/");
+  const t = (slash < 0 ? bare : bare.slice(0, slash)).toLowerCase();
   const host = t.includes(".") ? t : `${t}.cloudflareaccess.com`;
   if (!/^[a-z0-9-]+\.cloudflareaccess\.com$/.test(host)) throw new Error("ACCESS_TEAM_DOMAIN must be your team name or <team>.cloudflareaccess.com");
   return `https://${host}`;
