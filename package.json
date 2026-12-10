@@ -1,0 +1,26 @@
+{
+  "name": "ai-crawler-tracker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Daily counts of AI crawler visits to your Cloudflare sites, with real and fake crawlers told apart, on a Cloudflare Worker.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "scripts": {
+    "dev": "wrangler dev --test-scheduled",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm test",
+    "demo": "esbuild scripts/demo.ts --bundle --platform=node --format=esm --outfile=.wrangler/demo.mjs --log-level=warning && node .wrangler/demo.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261208.1",
+    "@types/node": "^22.20.8",
+    "typescript": "^6.0.3",
+    "vitest": "^4.1.12",
+    "wrangler": "^4.172.1"
+  }
+}

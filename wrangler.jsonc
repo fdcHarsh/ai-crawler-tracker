@@ -1,0 +1,24 @@
+// Copy your values in, then: npx wrangler deploy
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ai-crawler-tracker",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  // Each hour, at 7 past: reads every finished day not yet stored (a few per run).
+  "triggers": { "crons": ["7 * * * *"] },
+  "d1_databases": [
+    // npx wrangler d1 create ai-crawler-tracker, then paste its database_id here.
+    { "binding": "DB", "database_name": "ai-crawler-tracker", "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID" }
+  ],
+  "vars": {
+    // One entry per site. zone: the zone id from the site's Overview page in
+    // the Cloudflare dashboard. token (optional): the name of the Worker
+    // secret holding a token that can read this zone's analytics; defaults
+    // to CF_ANALYTICS_TOKEN.
+    "SITES": [
+      { "host": "example.com", "zone": "00000000000000000000000000000000" }
+    ]
+    // "DASHBOARD_PUBLIC": "true"  only when Cloudflare Access guards the Worker
+  },
+  "observability": { "enabled": true }
+}

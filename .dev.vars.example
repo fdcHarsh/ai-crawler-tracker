@@ -1,0 +1,3 @@
+# Copy to .dev.vars for `npm run dev`. Never commit .dev.vars.
+CF_ANALYTICS_TOKEN=your-read-only-analytics-token
+DASHBOARD_PASSWORD=choose-a-long-password

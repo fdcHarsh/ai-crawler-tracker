@@ -1,0 +1,8 @@
+node_modules/
+.wrangler/
+.dev.vars
+.env
+*.json.out
+/bots*.json
+docs/demo.html
+__pycache__/
