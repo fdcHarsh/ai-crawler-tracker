@@ -5,7 +5,7 @@
 Fixes from the first independent review. On upgrade, the days Cloudflare still holds (about the last month) are read again so they get the new figures; until they are, they keep their 0.1.0 figures, so nothing is lost if they cannot be read again. Older days collected by 0.1.0 keep their totals, with verified and refused-by-site left at zero.
 
 **Accuracy**
-- Visits are now split into **verified** (from the operator's published addresses), **unverified** (no list to check against, so the name is taken on trust) and **suspicious** (wrong addresses, or scanner requests). 0.1.0 showed verified and unverified together as real.
+- Visits are now split into **verified** (from the operator's published addresses), **unverified** (no list to check against, so the name is taken on trust) and **suspicious** (wrong addresses, or scanner requests under a name that cannot be verified by address; a verified address asking for a scanner path still counts as verified). 0.1.0 showed verified and unverified together as real.
 - **Stopped by Cloudflare** now means a Cloudflare security rule blocked or challenged the request (Cloudflare's `securityAction`). A 401 or 403 from the site itself is shown separately as **Refused by site**. 0.1.0 called every 403 a Cloudflare block.
 - Change against the period before is now the average per collected day, and is shown only when both periods were read in full on at least 80% of their days (days counted low, or still holding figures from before the upgrade, do not count). Days not collected show as gaps in the chart, not as zero.
 - An operator address list that reads but holds no usable range is treated as unavailable (visits stay unverified), not as an empty list that would make every visit suspicious.
@@ -14,7 +14,7 @@ Fixes from the first independent review. On upgrade, the days Cloudflare still h
 
 **Security**
 - `DASHBOARD_PUBLIC` is removed. Cloudflare Access sign-in is now checked by the Worker itself (`ACCESS_TEAM_DOMAIN` and `ACCESS_AUD`): the token's signature, issuer, audience and expiry. A Worker URL that Access does not cover stays closed.
-- Optional rate limit on sign-in, by password or Access token (`AUTH_LIMITER` binding, on in the default `wrangler.jsonc`). Access keys are read again for an unknown key id at most once a minute, and requests that arrive together share one read.
+- Optional rate limit on sign-in, by password or Access token (`AUTH_LIMITER` binding, on in the default `wrangler.jsonc`, 60 requests a minute per address so normal browsing is not cut off). Access keys are read again for an unknown key id at most once a minute, and requests that arrive together share one read.
 
 **Robustness**
 - `hosts` per site, for a zone that serves more than one site; two sites on one zone must split its hosts.
