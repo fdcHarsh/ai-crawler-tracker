@@ -139,9 +139,6 @@ describe("collectBotVisits", () => {
     expect(by.KimiBot).toMatchObject({ real: 0, fake: 10 });
     const pages = await botPages(d1, "example.com", "2026-11-09", "2026-11-09", ["ai-search"], false);
     expect(pages.map((p) => p.path)).toEqual(["/services/", "/blog/a/"]);
-    // A blocked page names only the crawlers that were refused it.
-    const refused = await botPages(d1, "example.com", "2026-11-09", "2026-11-09", ["ai-search", "ai-training"], true);
-    expect(refused).toEqual([expect.objectContaining({ path: "/", blocked: 8, bots: "GPTBot" })]);
   });
 
   it("gives each site its own calls, and leaves a day it cannot finish for the next run", async () => {
@@ -250,6 +247,18 @@ describe("collectBotVisits", () => {
     const body = (await crawlersBody(d1, v, true, now)).value;
     expect(body).toContain("those days are counted low");
     expect(body).toContain("(9 Nov, 10 Nov)");
+  });
+
+  it("names only the crawlers that were refused a blocked page, and only readers for a read one", async () => {
+    const { d1, db } = sqliteD1();
+    await botPages(d1, "example.com", "2026-11-09", "2026-11-09", ["ai-search"], true);
+    const ins = db.prepare("INSERT INTO bot_pages (site, day, bot, kind, path, read, blocked, other) VALUES (?, '2026-11-09', ?, 'ai-search', '/p/', ?, ?, 0)");
+    ins.run("example.com", "OAI-SearchBot", 5, 0);
+    ins.run("example.com", "PerplexityBot", 0, 3);
+    const [blocked] = await botPages(d1, "example.com", "2026-11-09", "2026-11-09", ["ai-search"], true);
+    expect(blocked).toMatchObject({ path: "/p/", blocked: 3, bots: "PerplexityBot" });
+    const [read] = await botPages(d1, "example.com", "2026-11-09", "2026-11-09", ["ai-search"], false);
+    expect(read).toMatchObject({ path: "/p/", read: 5, bots: "OAI-SearchBot" });
   });
 
   it("windows are whole UTC days ending yesterday", () => {
