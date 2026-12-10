@@ -36,7 +36,7 @@ Every request under a crawler's name is one of:
 
 | Label | Meaning |
 | --- | --- |
-| **Pages read** | 2xx or 304. A page that answers 200 with an error or login screen still counts as read. |
+| **Successful requests** | 2xx or 304, for pages, images, scripts and styles alike. The dashboard also says how many of them were pages. A page that answers 200 with an error or login screen still counts as successful. |
 | **Stopped by Cloudflare** | A Cloudflare security rule blocked the request or showed a challenge (Cloudflare's `securityAction`). Crawlers cannot pass challenges. |
 | **Refused by site** | 401 or 403 that did not come from a Cloudflare rule: your server, application or another firewall. |
 | **Redirected**, **Not found** | 3xx, and 404 or 410. |

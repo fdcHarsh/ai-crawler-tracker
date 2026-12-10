@@ -7,7 +7,7 @@
 
 import { verifyAccess } from "./access";
 import { collectBotVisits } from "./collect";
-import { ConfigError, parseLimits, parseSites, type Site } from "./config";
+import { ConfigError, parseLimits, parseSites, type Limits, type Site } from "./config";
 import { configuredSites, crawlerView, crawlersBody, crawlersCsv, page } from "./dashboard";
 import { html } from "./html";
 
@@ -118,9 +118,10 @@ export async function handle(request: Request, env: Env, now = Date.now()): Prom
   const blocked = await guard(request, env);
   if (blocked) return blocked;
   let sites: Site[];
+  let limits: Limits;
   try {
     sites = parseSites(env.SITES);
-    parseLimits(env);
+    limits = parseLimits(env);
   } catch (e) {
     if (e instanceof ConfigError) return message(500, "Check the Settings", e.message);
     throw e;
@@ -132,7 +133,7 @@ export async function handle(request: Request, env: Env, now = Date.now()): Prom
     const name = `crawler-visits-${v.site.replace(/[^a-z0-9.-]/g, "")}-${v.days}d.csv`;
     return new Response(csv, { headers: { ...SECURITY_HEADERS, "content-type": "text/csv; charset=utf-8", "content-disposition": `attachment; filename="${name}"` } });
   }
-  const body = await crawlersBody(env.DB, v, configuredSites(sites, env).has(v.site), now);
+  const body = await crawlersBody(env.DB, v, configuredSites(sites, env).has(v.site), now, limits.pagesKeepDays);
   return respond(page(`Bots and AI Crawlers: ${v.site}`, body), 200);
 }
 

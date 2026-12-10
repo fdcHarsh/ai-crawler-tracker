@@ -5,7 +5,8 @@
 // plan. The hourly cron (index.ts) reads each finished day from Cloudflare's
 // GraphQL analytics, names the crawler behind each request (classify.ts)
 // and stores per day:
-//   bot_daily  each crawler's visits, pages read, stopped and suspicious
+//   bot_daily  each crawler's visits, successful requests, stopped and
+//              suspicious
 //   bot_pages  the pages each crawler read or was refused (PAGES_KEEP_DAYS)
 //   bot_runs   which days are read, so a missed hour or a new site is caught
 //              up, oldest day first, while Cloudflare still has it. A day is
@@ -309,10 +310,14 @@ function statements(db: D1Database, site: BotSite, day: string, r: DayResult, at
         .prepare("INSERT INTO bot_daily (site, day, bot, operator, kind, checked, requests, real, read, blocked, redirected, not_found, fake, verified, denied) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)")
         .bind(site, day, t.bot.name, t.bot.operator, t.bot.kind, t.checked ? 1 : 0, t.requests, t.real, t.read, t.blocked, t.redirected, t.notFound, t.fake, t.verified, t.denied),
     );
-    const pages = [...t.pages.entries()].sort((a, b) => b[1].read + b[1].blocked + b[1].other - (a[1].read + a[1].blocked + a[1].other));
+    // Images, scripts and styles keep their own line, outside the cap, so
+    // the pages read can be told from them.
+    const pages = [...t.pages.entries()].filter(([path]) => path !== ASSETS_PATH).sort((a, b) => b[1].read + b[1].blocked + b[1].other - (a[1].read + a[1].blocked + a[1].other));
     const kept = pages.slice(0, pagesPerBot);
     const rest = pages.slice(pagesPerBot).reduce((acc, [, p]) => ({ read: acc.read + p.read, blocked: acc.blocked + p.blocked, other: acc.other + p.other }), { read: 0, blocked: 0, other: 0 });
     if (rest.read + rest.blocked + rest.other) kept.push([OTHER_PAGES_PATH, rest]);
+    const assets = t.pages.get(ASSETS_PATH);
+    if (assets) kept.push([ASSETS_PATH, assets]);
     for (const [path, p] of kept) {
       out.push(
         db
@@ -447,6 +452,17 @@ export async function botPages(db: D1Database, site: BotSite, from: string, to: 
     .bind(site, from, to, ASSETS_PATH, limit)
     .all<BotPage>();
   return r.results ?? [];
+}
+
+// Successful requests for pages, not images, scripts or styles. bot_pages
+// keeps PAGES_KEEP_DAYS, so this is whole only for periods within it.
+export async function botPagesRead(db: D1Database, site: BotSite, from: string, to: string, kinds: readonly BotKind[]): Promise<number> {
+  await ensureSchema(db);
+  const r = await db
+    .prepare(`SELECT SUM(read) AS n FROM bot_pages WHERE site = ?1 AND day >= ?2 AND day <= ?3 AND kind IN (${kindsIn(kinds)}) AND path <> ?4`)
+    .bind(site, from, to, ASSETS_PATH)
+    .first<{ n: number | null }>();
+  return r?.n ?? 0;
 }
 
 export type BotCoverage = { days: number; first: string | null; last: string | null; lastAt: number | null; short: string[]; collected: string[]; full: string[]; stale: string[] };

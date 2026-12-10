@@ -312,3 +312,29 @@ describe("Access keys under made-up tokens", () => {
     expect((await guard(req, env, f.fetchImpl))?.status).toBe(429);
   });
 });
+
+describe("successful requests and pages", () => {
+  it("counts pages apart from images, scripts and styles, even with no page lines kept", async () => {
+    const { d1 } = sqliteD1();
+    const ua = "Mozilla/5.0 (compatible; Meta-WebIndexer/1.0)";
+    const groups = [
+      { count: 5, dimensions: { userAgent: ua, edgeResponseStatus: 200, clientRequestHTTPHost: "example.com", clientRequestPath: "/a/" } },
+      { count: 7, dimensions: { userAgent: ua, edgeResponseStatus: 200, clientRequestHTTPHost: "example.com", clientRequestPath: "/x.png" } },
+    ];
+    const fake = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).includes("graphql")) return Response.json({ prefixes: [{ ipv4Prefix: "1.1.1.0/24" }] });
+      const withIp = JSON.parse(String(init?.body)).query.includes("clientIP");
+      return Response.json({ data: { viewer: { zones: [{ httpRequestsAdaptiveGroups: withIp ? [] : groups }] } }, errors: null });
+    }) as typeof fetch;
+    const now = Date.parse("2026-12-09T03:00:00Z");
+    const sites = parseSites([{ host: "example.com", zone: "a".repeat(32) }]);
+    await collectBotVisits(sites, { CF_ANALYTICS_TOKEN: "t" }, d1, now, fake, { ...parseLimits({}), daysPerRun: 1, pagesPerBot: 0 });
+    const v = crawlerView(new URL("https://t.example/?days=30&group=all"), ["example.com"]);
+    const body = (await crawlersBody(d1, v, true, now)).value;
+    expect(body).toContain("Successful Requests");
+    expect(body).not.toContain("Pages Read");
+    expect(body).toContain("5 of them pages");
+    // A period longer than page lines are kept gives no page figure.
+    expect((await crawlersBody(d1, v, true, now, 7)).value).toContain("including images, scripts and styles");
+  });
+});

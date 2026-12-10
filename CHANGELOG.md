@@ -9,6 +9,7 @@ Fixes from the first independent review. On upgrade, the days Cloudflare still h
 - **Stopped by Cloudflare** now means a Cloudflare security rule blocked or challenged the request (Cloudflare's `securityAction`). A 401 or 403 from the site itself is shown separately as **Refused by site**. 0.1.0 called every 403 a Cloudflare block.
 - Change against the period before is now the average per collected day, and is shown only when both periods were read in full on at least 80% of their days (days counted low, or still holding figures from before the upgrade, do not count). Days not collected show as gaps in the chart, not as zero.
 - An operator address list that reads but holds no usable range is treated as unavailable (visits stay unverified), not as an empty list that would make every visit suspicious.
+- **Pages read** is now **Successful requests**: 2xx and 304 answers, which include images, scripts and styles. The dashboard says how many of them were pages, from the page lines (within `PAGES_KEEP_DAYS`). The CSV column is renamed to match.
 - The scanner path rule now matches file names and endpoints only. Pages such as `/blog/how-to-use-supabase/` no longer count as scanner requests.
 
 **Security**
