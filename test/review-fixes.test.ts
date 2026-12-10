@@ -14,7 +14,11 @@ const sqliteD1Wrap = (d1: D1Database) => ({ prepare: d1.prepare.bind(d1), batch:
 
 const enc = (o: unknown) => Buffer.from(typeof o === "string" ? o : JSON.stringify(o)).toString("base64url");
 
+// Each fixture has its own team, so the Access key cache, kept per team,
+// never hands one test another test's key.
+let teams = 0;
 async function accessFixture() {
+  const team = `team${++teams}`;
   const pair = (await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"])) as CryptoKeyPair;
   const jwk = { ...(await crypto.subtle.exportKey("jwk", pair.publicKey)), kid: "k1" };
   const sign = async (claims: Record<string, unknown>, kid = "k1") => {
@@ -25,36 +29,38 @@ async function accessFixture() {
   };
   let certCalls = 0;
   const fetchImpl = (async (input: RequestInfo | URL) => {
-    if (String(input) === "https://myteam.cloudflareaccess.com/cdn-cgi/access/certs") {
+    if (String(input) === `https://${team}.cloudflareaccess.com/cdn-cgi/access/certs`) {
       certCalls++;
       return Response.json({ keys: [jwk] });
     }
     return new Response("nope", { status: 404 });
   }) as typeof fetch;
-  return { sign, fetchImpl, calls: () => certCalls };
+  return { team, iss: `https://${team}.cloudflareaccess.com`, sign, fetchImpl, calls: () => certCalls };
 }
 
 describe("Cloudflare Access sign-in", () => {
   const now = Date.parse("2026-12-10T12:00:00Z");
-  const good = { iss: "https://myteam.cloudflareaccess.com", aud: ["aud-tag"], exp: now / 1000 + 600, email: "me@example.com" };
+  const goodFor = (iss: string) => ({ iss, aud: ["aud-tag"], exp: now / 1000 + 600, email: "me@example.com" });
 
   it("accepts a valid token and refuses forged, foreign, expired or missing ones", async () => {
     const f = await accessFixture();
-    expect(await verifyAccess(await f.sign(good), "myteam", "aud-tag", f.fetchImpl, now)).toBe("me@example.com");
-    expect(await verifyAccess(await f.sign({ ...good, aud: ["other-app"] }), "myteam", "aud-tag", f.fetchImpl, now)).toBeNull();
-    expect(await verifyAccess(await f.sign({ ...good, iss: "https://evil.cloudflareaccess.com" }), "myteam", "aud-tag", f.fetchImpl, now)).toBeNull();
-    expect(await verifyAccess(await f.sign({ ...good, exp: now / 1000 - 1 }), "myteam", "aud-tag", f.fetchImpl, now)).toBeNull();
-    expect(await verifyAccess(await f.sign(good, "unknown-kid"), "myteam", "aud-tag", f.fetchImpl, now)).toBeNull();
+    const good = goodFor(f.iss);
+    expect(await verifyAccess(await f.sign(good), f.team, "aud-tag", f.fetchImpl, now)).toBe("me@example.com");
+    expect(await verifyAccess(await f.sign({ ...good, aud: ["other-app"] }), f.team, "aud-tag", f.fetchImpl, now)).toBeNull();
+    expect(await verifyAccess(await f.sign({ ...good, iss: "https://evil.cloudflareaccess.com" }), f.team, "aud-tag", f.fetchImpl, now)).toBeNull();
+    expect(await verifyAccess(await f.sign({ ...good, exp: now / 1000 - 1 }), f.team, "aud-tag", f.fetchImpl, now)).toBeNull();
+    expect(await verifyAccess(await f.sign(good, "unknown-kid"), f.team, "aud-tag", f.fetchImpl, now)).toBeNull();
     const t = await f.sign(good);
     const forged = `${t.split(".")[0]}.${enc({ ...good, email: "attacker@example.com" })}.${t.split(".")[2]}`;
-    expect(await verifyAccess(forged, "myteam", "aud-tag", f.fetchImpl, now)).toBeNull();
-    expect(await verifyAccess(null, "myteam", "aud-tag", f.fetchImpl, now)).toBeNull();
-    expect(await verifyAccess("not.a.jwt", "myteam", "aud-tag", f.fetchImpl, now)).toBeNull();
+    expect(await verifyAccess(forged, f.team, "aud-tag", f.fetchImpl, now)).toBeNull();
+    expect(await verifyAccess(null, f.team, "aud-tag", f.fetchImpl, now)).toBeNull();
+    expect(await verifyAccess("not.a.jwt", f.team, "aud-tag", f.fetchImpl, now)).toBeNull();
   });
 
   it("guards the dashboard with Access when it is set, whatever the password", async () => {
     const f = await accessFixture();
-    const env = { DB: sqliteD1().d1, SITES: [], ACCESS_TEAM_DOMAIN: "myteam.cloudflareaccess.com", ACCESS_AUD: "aud-tag", DASHBOARD_PASSWORD: "pw" } as Env;
+    const good = goodFor(f.iss);
+    const env = { DB: sqliteD1().d1, SITES: [], ACCESS_TEAM_DOMAIN: `${f.team}.cloudflareaccess.com`, ACCESS_AUD: "aud-tag", DASHBOARD_PASSWORD: "pw" } as Env;
     const req = (h: Record<string, string>) => new Request("https://tracker.example.workers.dev/", { headers: h });
     expect((await guard(req({ authorization: `Basic ${btoa("x:pw")}` }), env, f.fetchImpl))?.status).toBe(403);
     const token = await f.sign({ ...good, exp: Date.now() / 1000 + 600 });
@@ -291,23 +297,23 @@ describe("Access keys under made-up tokens", () => {
     let calls = 0;
     const certs = (async (input: RequestInfo | URL, init?: RequestInit) => {
       calls++;
-      return f.fetchImpl(String(input).replace("throttle", "myteam"), init);
+      return f.fetchImpl(input, init);
     }) as typeof fetch;
     const now = Date.parse("2026-12-10T12:00:00Z");
-    const claims = { iss: "https://throttle.cloudflareaccess.com", aud: ["aud-tag"], exp: now / 1000 + 600 };
+    const claims = { iss: f.iss, aud: ["aud-tag"], exp: now / 1000 + 600 };
     const forged = await Promise.all(Array.from({ length: 20 }, (_, i) => f.sign(claims, `made-up-${i}`)));
-    const results = await Promise.all(forged.map((t) => verifyAccess(t, "throttle", "aud-tag", certs, now)));
+    const results = await Promise.all(forged.map((t) => verifyAccess(t, f.team, "aud-tag", certs, now)));
     expect(results.every((r) => r === null)).toBe(true);
     expect(calls).toBeLessThanOrEqual(2);
-    for (const t of forged) await verifyAccess(t, "throttle", "aud-tag", certs, now + 30_000);
+    for (const t of forged) await verifyAccess(t, f.team, "aud-tag", certs, now + 30_000);
     expect(calls).toBeLessThanOrEqual(2);
-    await verifyAccess(forged[0], "throttle", "aud-tag", certs, now + 61_000);
+    await verifyAccess(forged[0], f.team, "aud-tag", certs, now + 61_000);
     expect(calls).toBeLessThanOrEqual(3);
   });
 
   it("limits Access sign-in tries per address when a limiter is bound", async () => {
     const f = await accessFixture();
-    const env = { DB: sqliteD1().d1, SITES: [], ACCESS_TEAM_DOMAIN: "myteam", ACCESS_AUD: "aud-tag", AUTH_LIMITER: { limit: async () => ({ success: false }) } } as unknown as Env;
+    const env = { DB: sqliteD1().d1, SITES: [], ACCESS_TEAM_DOMAIN: f.team, ACCESS_AUD: "aud-tag", AUTH_LIMITER: { limit: async () => ({ success: false }) } } as unknown as Env;
     const req = new Request("https://t.example/", { headers: { "cf-access-jwt-assertion": "a.b.c" } });
     expect((await guard(req, env, f.fetchImpl))?.status).toBe(429);
   });
