@@ -1,5 +1,7 @@
 # ai-crawler-tracker
 
+[![CI](https://github.com/fdcHarsh/ai-crawler-tracker/actions/workflows/ci.yml/badge.svg)](https://github.com/fdcHarsh/ai-crawler-tracker/actions/workflows/ci.yml)
+
 See which AI crawlers read your website, which pages they read, which ones your firewall turns away, and which "AI crawlers" are really scanners wearing a borrowed name.
 
 It runs as one small Cloudflare Worker on your own account. Every hour it reads your sites' traffic from Cloudflare's analytics, names the crawler behind each request, checks it against the addresses its company publishes, and keeps a daily tally in D1. A dashboard shows the result, and a CSV export gives you the raw days.
