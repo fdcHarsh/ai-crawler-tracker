@@ -11,5 +11,5 @@ CREATE TABLE IF NOT EXISTS bot_runs (site TEXT NOT NULL, day TEXT NOT NULL, at I
 CREATE INDEX IF NOT EXISTS bot_pages_day ON bot_pages (day);
 
 CREATE TABLE IF NOT EXISTS tracker_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
-INSERT OR IGNORE INTO tracker_meta (key, value) VALUES ('schema_version', '2');
+-- The tracker records the schema version itself once it has checked the tables.
 

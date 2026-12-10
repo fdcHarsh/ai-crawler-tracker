@@ -1,6 +1,6 @@
 // Fixes from the 0.1.0 review: Access tokens, verification labels, budgets,
 // coverage, caps and the schema upgrade.
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { teamOrigin, verifyAccess } from "../src/access";
 import { loadNets } from "../src/classify";
 import { botCoverage, botTotals, collectBotVisits, ensureSchema, MORE_OTHER_BOTS, SCHEMA_VERSION, stoppedByCloudflare, tallyDay } from "../src/collect";
@@ -165,8 +165,10 @@ describe("schema upgrade", () => {
     expect(days("bot_runs")).toEqual(["2020-01-01", kept, recent]);
     expect(days("bot_daily")).toEqual(["2020-01-01", kept, recent]);
     expect(days("bot_pages")).toEqual([recent]);
+    // Days too old to read again are kept as legacy: not counted as read in full.
     const states = db.prepare("SELECT day, state FROM bot_runs ORDER BY day").all().map((r) => (r as { state: string }).state);
-    expect(states).toEqual(["complete", "complete", "stale"]);
+    expect(states).toEqual(["legacy", "legacy", "stale"]);
+    expect((await botCoverage(d1, "example.com", "2020-01-01", "2020-01-01")).full).toEqual([]);
     expect(db.prepare("SELECT value FROM tracker_meta WHERE key = 'schema_version'").get()).toEqual({ value: String(SCHEMA_VERSION) });
     // A second upgrade finds the version and does nothing.
     await ensureSchema(sqliteD1Wrap(d1));
@@ -233,7 +235,10 @@ describe("days read again", () => {
   const down = cloudflare(() => Response.json({ data: null, errors: [{ message: "Authentication error" }] }, { status: 403 }));
   const sites = parseSites([{ host: "example.com", zone: "a".repeat(32) }]);
 
+  // One clock for the fixture, the upgrade's cutoff and the collection.
+  afterEach(() => vi.useRealTimers());
   async function upgraded() {
+    vi.useFakeTimers({ now, toFake: ["Date"] });
     const { d1, db } = sqliteD1();
     db.exec("CREATE TABLE bot_daily (site TEXT NOT NULL, day TEXT NOT NULL, bot TEXT NOT NULL, operator TEXT NOT NULL, kind TEXT NOT NULL, checked INTEGER NOT NULL, requests INTEGER NOT NULL, real INTEGER NOT NULL, read INTEGER NOT NULL, blocked INTEGER NOT NULL, redirected INTEGER NOT NULL, not_found INTEGER NOT NULL, fake INTEGER NOT NULL, PRIMARY KEY (site, day, bot)) WITHOUT ROWID");
     db.exec("CREATE TABLE bot_runs (site TEXT NOT NULL, day TEXT NOT NULL, at INTEGER NOT NULL, groups INTEGER NOT NULL, truncated INTEGER NOT NULL, PRIMARY KEY (site, day)) WITHOUT ROWID");
@@ -245,6 +250,8 @@ describe("days read again", () => {
     db.prepare("INSERT OR IGNORE INTO bot_runs VALUES ('example.com', ?, 0, 1, 0)").run(day);
     db.prepare("INSERT INTO bot_daily VALUES ('example.com', ?, 'Meta-WebIndexer', 'Meta', 'ai-search', 0, 9, 9, 9, 0, 0, 0, 0)").run(day);
     await ensureSchema(d1);
+    // Only the day under test is left to read again.
+    db.prepare("UPDATE bot_runs SET state = 'complete' WHERE day <> ?").run(day);
     return { d1, db };
   }
   const state = (db: ReturnType<typeof sqliteD1>["db"], d: string) => (db.prepare("SELECT state FROM bot_runs WHERE day = ?").get(d) as { state: string } | undefined)?.state;
@@ -342,6 +349,8 @@ describe("successful requests and pages", () => {
     expect(body).toContain("5 of them pages");
     // A period longer than page lines are kept gives no page figure.
     expect((await crawlersBody(d1, v, true, now, 7)).value).toContain("including images, scripts and styles");
+    // A period as long as page lines are kept still has them all.
+    expect((await crawlersBody(d1, v, true, now, 30)).value).toContain("5 of them pages");
   });
 });
 
@@ -356,5 +365,67 @@ describe("counts and coverage agree", () => {
     const rows = await botTotals(d1, "example.com", "2026-11-01", "2026-11-02", ["ai-search"]);
     expect(rows[0].real).toBe(200);
     expect((await botCoverage(d1, "example.com", "2026-11-01", "2026-11-02")).collected).toEqual(["2026-11-01"]);
+  });
+});
+
+describe("writing a big day", () => {
+  it("keeps a day's old figures when a later batch of its new ones fails", async () => {
+    const { d1, db } = sqliteD1();
+    await ensureSchema(d1);
+    const now = Date.parse("2026-12-09T03:00:00Z");
+    const day = "2026-11-09";
+    db.prepare("INSERT INTO bot_runs (site, day, at, groups, truncated, state) VALUES ('example.com', ?, 0, 1, 0, 'stale')").run(day);
+    db.prepare("INSERT INTO bot_daily (site, day, bot, operator, kind, checked, requests, real, read, blocked, redirected, not_found, fake, verified, denied) VALUES ('example.com', ?, 'Meta-WebIndexer', 'Meta', 'ai-search', 0, 9, 9, 9, 0, 0, 0, 0, 0, 0)").run(day);
+    // 300 pages: more lines than one batch holds.
+    const groups = Array.from({ length: 300 }, (_, i) => ({ count: 1, dimensions: { userAgent: "Mozilla/5.0 (compatible; Meta-WebIndexer/1.0)", edgeResponseStatus: 200, clientRequestHTTPHost: "example.com", clientRequestPath: `/p${i}/` } }));
+    const fake = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).includes("graphql")) return Response.json({ prefixes: [{ ipv4Prefix: "1.1.1.0/24" }] });
+      const withIp = JSON.parse(String(init?.body)).query.includes("clientIP");
+      return Response.json({ data: { viewer: { zones: [{ httpRequestsAdaptiveGroups: withIp ? [] : groups }] } }, errors: null });
+    }) as typeof fetch;
+    let batches = 0;
+    const failing = { prepare: d1.prepare.bind(d1), batch: async (b: D1PreparedStatement[]) => { if (++batches === 3) throw new Error("D1 went away"); return d1.batch(b); } } as unknown as D1Database;
+    const sites = parseSites([{ host: "example.com", zone: "a".repeat(32) }]);
+    const limits = { ...parseLimits({}), daysPerRun: 1, pagesPerBot: 1000 };
+    // Mark every other day read, so this one is the run's only day.
+    const fill = db.prepare("INSERT OR IGNORE INTO bot_runs (site, day, at, groups, truncated) VALUES ('example.com', ?, 0, 1, 0)");
+    for (let i = 1; i <= 30; i++) fill.run(new Date(now - i * 86_400_000).toISOString().slice(0, 10));
+    await expect(collectBotVisits(sites, { CF_ANALYTICS_TOKEN: "t" }, failing, now, fake, limits)).rejects.toThrow(/D1 went away/);
+    expect((await botTotals(d1, "example.com", day, day, ["ai-search"]))[0]).toMatchObject({ real: 9 });
+    expect((db.prepare("SELECT state FROM bot_runs WHERE day = ?").get(day) as { state: string }).state).toBe("stale");
+    // The next run writes the whole day and swaps it in.
+    await collectBotVisits(sites, { CF_ANALYTICS_TOKEN: "t" }, d1, now, fake, limits);
+    expect((await botTotals(d1, "example.com", day, day, ["ai-search"]))[0]).toMatchObject({ real: 300 });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM bot_pages WHERE site <> 'example.com'").get()).toEqual({ n: 0 });
+  });
+});
+
+describe("Access key rotation", () => {
+  it("lets requests that arrive during a key read use the new keys", async () => {
+    const team = "rotation";
+    const iss = `https://${team}.cloudflareaccess.com`;
+    const gen = () => crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"]) as Promise<CryptoKeyPair>;
+    const [a, b] = await Promise.all([gen(), gen()]);
+    const jwk = async (k: CryptoKeyPair, kid: string) => ({ ...(await crypto.subtle.exportKey("jwk", k.publicKey)), kid });
+    let keys = [await jwk(a, "A")];
+    let calls = 0;
+    const certs = (async () => {
+      calls++;
+      await new Promise((r) => setTimeout(r, 20));
+      return Response.json({ keys });
+    }) as unknown as typeof fetch;
+    const now = Date.parse("2026-12-10T12:00:00Z");
+    const sign = async (k: CryptoKeyPair, kid: string) => {
+      const head = enc({ alg: "RS256", kid });
+      const body = enc({ iss, aud: ["aud-tag"], exp: now / 1000 + 600, email: "me@example.com" });
+      const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", k.privateKey, new TextEncoder().encode(`${head}.${body}`));
+      return `${head}.${body}.${Buffer.from(sig).toString("base64url")}`;
+    };
+    expect(await verifyAccess(await sign(a, "A"), team, "aud-tag", certs, now)).toBe("me@example.com");
+    keys = [await jwk(a, "A"), await jwk(b, "B")];
+    const t = await sign(b, "B");
+    const both = await Promise.all([verifyAccess(t, team, "aud-tag", certs, now + 1000), verifyAccess(t, team, "aud-tag", certs, now + 1000)]);
+    expect(both).toEqual(["me@example.com", "me@example.com"]);
+    expect(calls).toBe(2);
   });
 });

@@ -52,7 +52,7 @@ for (let i = 60; i >= 1; i--) {
     });
     if (blocked) db.prepare("INSERT OR REPLACE INTO bot_pages VALUES (?,?,?,?,?,?,?,?)").run(site, day, name, kind, pages[(i % 3) + 1], 0, blocked, 0);
   }
-  db.prepare("INSERT INTO bot_runs VALUES (?,?,?,?,?)").run(site, day, now, 400, 0);
+  db.prepare("INSERT INTO bot_runs (site, day, at, groups, truncated) VALUES (?,?,?,?,?)").run(site, day, now, 400, 0);
 }
 
 const env = { DB: d1, SITES: [{ host: site, zone: "0".repeat(32) }, { host: "example.org", zone: "1".repeat(32) }], DASHBOARD_PASSWORD: "demo", CF_ANALYTICS_TOKEN: "sample" };

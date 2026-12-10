@@ -13,7 +13,8 @@
 //              complete; partial (the run's calls ran out, so it is read
 //              again later); or stale (collected before an upgrade that
 //              added figures, so it is read again, its old figures kept
-//              until then)
+//              until then), or legacy (collected before an upgrade, too old to
+//              be read again; kept, but not counted as read in full)
 // Each site needs an API token that can read its zone's analytics, kept as
 // a Worker secret (see config.ts). A site without one is skipped.
 //
@@ -112,7 +113,9 @@ async function upgrade(db: D1Database): Promise<void> {
   for (const [c, sql] of ADDED_DAILY) if (!daily.has(c)) steps.push(db.prepare(sql));
   if (!runs.has("state")) steps.push(db.prepare("ALTER TABLE bot_runs ADD COLUMN state TEXT NOT NULL DEFAULT 'complete'"));
   const from = daysToRead(Date.now())[0];
-  if (!daily.has("verified") && from) steps.push(db.prepare("UPDATE bot_runs SET state = 'stale' WHERE day >= ?1").bind(from));
+  // 0.1.0's days: stale where Cloudflare still has them (read again), legacy
+  // before that (kept as they are, but not counted as read in full).
+  if (!daily.has("verified")) steps.push(db.prepare("UPDATE bot_runs SET state = CASE WHEN day >= ?1 THEN 'stale' ELSE 'legacy' END").bind(from ?? "9999"));
   steps.push(db.prepare("INSERT OR REPLACE INTO tracker_meta (key, value) VALUES ('schema_version', ?1)").bind(String(SCHEMA_VERSION)));
   try {
     await db.batch(steps);
@@ -296,11 +299,18 @@ async function readDay(token: string, s: Site, day: string, nets: Awaited<Return
   return { daily: [...tally.values()], groups: plain.rows.length + checked.rows.length, truncated: plain.truncated || checked.truncated, cut: plain.cut || checked.cut };
 }
 
-function statements(db: D1Database, site: BotSite, day: string, r: DayResult, at: number, pagesPerBot: number): D1PreparedStatement[] {
-  // The day stops counting as read until its last line is in: a write cut
-  // short leaves a gap that the next run fills, not half a day.
+// A day's new lines are first written under this name for the site, which no
+// query asks for (a host name has no "#"), then swapped in by one last batch,
+// which D1 runs as one transaction. Until then the day's old lines stay as
+// they are, so a write cut short loses nothing: the next run starts again.
+export const STAGED = "#new";
+
+// The statements that write a day: `stage` (in batches of BATCH) then `swap`
+// (one batch).
+function statements(db: D1Database, site: BotSite, day: string, r: DayResult, at: number, pagesPerBot: number): { stage: D1PreparedStatement[]; swap: D1PreparedStatement[] } {
+  const real = site;
+  site = `${real}${STAGED}`;
   const out: D1PreparedStatement[] = [
-    db.prepare("DELETE FROM bot_runs WHERE site = ?1 AND day = ?2").bind(site, day),
     db.prepare("DELETE FROM bot_daily WHERE site = ?1 AND day = ?2").bind(site, day),
     db.prepare("DELETE FROM bot_pages WHERE site = ?1 AND day = ?2").bind(site, day),
   ];
@@ -326,8 +336,14 @@ function statements(db: D1Database, site: BotSite, day: string, r: DayResult, at
       );
     }
   }
-  out.push(db.prepare("INSERT OR REPLACE INTO bot_runs (site, day, at, groups, truncated, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6)").bind(site, day, at, r.groups, r.truncated ? 1 : 0, r.cut ? "partial" : "complete"));
-  return out;
+  const swap = [
+    db.prepare("DELETE FROM bot_daily WHERE site = ?1 AND day = ?2").bind(real, day),
+    db.prepare("DELETE FROM bot_pages WHERE site = ?1 AND day = ?2").bind(real, day),
+    db.prepare("UPDATE bot_daily SET site = ?1 WHERE site = ?2 AND day = ?3").bind(real, site, day),
+    db.prepare("UPDATE bot_pages SET site = ?1 WHERE site = ?2 AND day = ?3").bind(real, site, day),
+    db.prepare("INSERT OR REPLACE INTO bot_runs (site, day, at, groups, truncated, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6)").bind(real, day, at, r.groups, r.truncated ? 1 : 0, r.cut ? "partial" : "complete"),
+  ];
+  return { stage: out, swap };
 }
 
 // `waiting`: sites left for a later run because this run's calls ran out.
@@ -375,6 +391,8 @@ export async function collectBotVisits(sites: readonly Site[], env: BotsEnv, db:
   }
   const cutoff = dayOf(now - limits.pagesKeepDays * DAY_MS);
   await db.prepare("DELETE FROM bot_pages WHERE day < ?1").bind(cutoff).run();
+  // Staged lines left by a write cut short, for days no longer read.
+  if (wanted[0]) await db.batch(["bot_daily", "bot_pages"].map((t) => db.prepare(`DELETE FROM ${t} WHERE day < ?1 AND site LIKE ?2`).bind(wanted[0], `%${STAGED}`)));
   // The cron run is marked failed, so the Worker logs show it.
   if (failed.length) throw new Error(failed.join("; "));
   return result;
@@ -402,14 +420,18 @@ async function collectSite(s: Site, token: string, db: D1Database, wanted: strin
       r = await readDay(token, s, day, nets, fetchImpl, budget);
     } catch (e) {
       if (!(e instanceof OutOfCalls)) throw e;
-      // A whole share was not enough: wait RETRY_MS before the next try.
-      if (again && before === 0) await db.prepare("UPDATE bot_runs SET at = ?3 WHERE site = ?1 AND day = ?2").bind(s.site, day, now).run();
+      // A try that made calls and still ran out waits RETRY_MS before the
+      // next one; a day that got no call at all is tried next run.
+      if (again && budget.calls > before) await db.prepare("UPDATE bot_runs SET at = ?3 WHERE site = ?1 AND day = ?2").bind(s.site, day, now).run();
       break;
     }
-    const all = statements(db, s.site, day, r, now, limits.pagesPerBot);
-    // The day's lines go in batches; bot_runs is last, so a day cut short
-    // is read again next hour.
-    for (let j = 0; j < all.length; j += BATCH) await db.batch(all.slice(j, j + BATCH));
+    const { stage, swap } = statements(db, s.site, day, r, now, limits.pagesPerBot);
+    // A small day goes in one batch; a big one is staged in batches first.
+    if (stage.length + swap.length <= BATCH) await db.batch([...stage, ...swap]);
+    else {
+      for (let j = 0; j < stage.length; j += BATCH) await db.batch(stage.slice(j, j + BATCH));
+      await db.batch(swap);
+    }
     result.read.push(`${s.site} ${day}`);
   }
 }
@@ -468,11 +490,12 @@ export async function botPagesRead(db: D1Database, site: BotSite, from: string, 
   return r?.n ?? 0;
 }
 
-export type BotCoverage = { days: number; first: string | null; last: string | null; lastAt: number | null; short: string[]; collected: string[]; full: string[]; stale: string[] };
+export type BotCoverage = { days: number; first: string | null; last: string | null; lastAt: number | null; short: string[]; collected: string[]; full: string[]; stale: string[]; legacy: string[] };
 
 // Days collected in all, and in [from, to]: which ones; which of those
 // Cloudflare could not give in full (short); which are complete and in full
-// (full); and which still hold figures from before an upgrade (stale).
+// (full); and which still hold figures from before an upgrade (stale, to be
+// read again; legacy, too old to be).
 export async function botCoverage(db: D1Database, site: BotSite, from = "", to = "9999"): Promise<BotCoverage> {
   await ensureSchema(db);
   const r = await db.prepare("SELECT COUNT(*) AS days, MIN(day) AS first, MAX(day) AS last, MAX(at) AS lastAt FROM bot_runs WHERE site = ?1").bind(site).first<Omit<BotCoverage, "short" | "collected">>();
@@ -484,6 +507,7 @@ export async function botCoverage(db: D1Database, site: BotSite, from = "", to =
     collected: rows.map((x) => x.day),
     full: rows.filter((x) => !x.truncated && x.state === "complete").map((x) => x.day),
     stale: rows.filter((x) => x.state === "stale").map((x) => x.day),
+    legacy: rows.filter((x) => x.state === "legacy").map((x) => x.day),
   };
 }
 

@@ -10,7 +10,8 @@ type Keys = { at: number; keys: Jwk[] };
 const cache = new Map<string, Keys>();
 const KEYS_TTL_MS = 60 * 60 * 1000;
 // An unknown key id makes the keys be read again, but at most this often per
-// team: a stream of made-up tokens cannot turn into a stream of fetches.
+// team in each Worker isolate (the state is in memory, so isolates do not
+// share it): a stream of made-up tokens cannot turn into a stream of fetches.
 const REFRESH_GAP_MS = 60 * 1000;
 const lastRefresh = new Map<string, number>();
 const reading = new Map<string, Promise<Jwk[]>>();
@@ -74,7 +75,13 @@ export async function verifyAccess(token: string | null, team: string, aud: stri
   let keys = await keysFor(origin, fetchImpl, now);
   let jwk = keys.find((k) => k.kid === head.kid);
   // Access rotates its keys: an unknown kid means read them again, at most
-  // once every REFRESH_GAP_MS.
+  // once every REFRESH_GAP_MS per isolate. A read already under way is
+  // waited for, so a request that arrives during it sees the new keys.
+  const pending = reading.get(origin);
+  if (!jwk && pending) {
+    keys = await pending;
+    jwk = keys.find((k) => k.kid === head.kid);
+  }
   if (!jwk && now - (lastRefresh.get(origin) ?? -Infinity) >= REFRESH_GAP_MS) {
     lastRefresh.set(origin, now);
     keys = await keysFor(origin, fetchImpl, now, true);

@@ -2,7 +2,7 @@
 
 ## 0.1.1
 
-Fixes from the first independent review. On upgrade, the days Cloudflare still holds (about the last month) are read again so they get the new figures; until they are, they keep their 0.1.0 figures, so nothing is lost if they cannot be read again. Older days collected by 0.1.0 keep their totals, with verified and refused-by-site left at zero.
+Fixes from the first independent review. On upgrade, the days Cloudflare still holds (about the last month) are read again so they get the new figures; until they are, they keep their 0.1.0 figures, so nothing is lost if they cannot be read again. Older days collected by 0.1.0 keep their totals, with verified and refused-by-site left at zero, and are not counted as read in full when comparing periods. A day's new figures are written out of sight and swapped in by one transaction, so a write cut short leaves the old ones in place.
 
 **Accuracy**
 - Visits are now split into **verified** (from the operator's published addresses), **unverified** (no list to check against, so the name is taken on trust) and **suspicious** (wrong addresses, or scanner requests under a name that cannot be verified by address; a verified address asking for a scanner path still counts as verified). 0.1.0 showed verified and unverified together as real.
@@ -14,7 +14,7 @@ Fixes from the first independent review. On upgrade, the days Cloudflare still h
 
 **Security**
 - `DASHBOARD_PUBLIC` is removed. Cloudflare Access sign-in is now checked by the Worker itself (`ACCESS_TEAM_DOMAIN` and `ACCESS_AUD`): the token's signature, issuer, audience and expiry. A Worker URL that Access does not cover stays closed.
-- Optional rate limit on sign-in, by password or Access token (`AUTH_LIMITER` binding, on in the default `wrangler.jsonc`, 60 requests a minute per address so normal browsing is not cut off). Access keys are read again for an unknown key id at most once a minute, and requests that arrive together share one read.
+- Optional rate limit on sign-in, by password or Access token (`AUTH_LIMITER` binding, on in the default `wrangler.jsonc`, 60 requests a minute per address so normal browsing is not cut off). Access keys are read again for an unknown key id at most once a minute per Worker isolate, and requests that arrive together in an isolate share one read (isolates do not share this state).
 
 **Robustness**
 - `hosts` per site, for a zone that serves more than one site; two sites on one zone must split its hosts.

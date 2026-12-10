@@ -113,7 +113,7 @@ export async function crawlersBody(db: D1Database, v: CrawlerView, configured: b
     botPages(db, v.site, w.from, w.to, kinds, true, 15),
     botCoverage(db, v.site, w.from, w.to),
     botCoverage(db, v.site, w.prevFrom, w.prevTo),
-    v.days < pagesKeepDays ? botPagesRead(db, v.site, w.from, w.to, kinds) : Promise.resolve(null),
+    v.days <= pagesKeepDays ? botPagesRead(db, v.site, w.from, w.to, kinds) : Promise.resolve(null),
   ]);
   const c = compareOf(v.days, cover.collected.length, prevCover.collected.length, cover.full.length, prevCover.full.length);
   const sum = (k: "real" | "verified" | "read" | "blocked" | "denied" | "fake", list: BotTotal[]) => list.reduce((a, r) => a + (r[k] ?? 0), 0);
@@ -134,6 +134,9 @@ export async function crawlersBody(db: D1Database, v: CrawlerView, configured: b
   const stale = cover.stale.length
     ? html`<p class="notice" role="status">${cover.stale.length === 1 ? "One day" : `${num(cover.stale.length)} days`} in this period still ${cover.stale.length === 1 ? "shows" : "show"} figures collected before the upgrade, with verified and refused by site at zero. They are being read again from Cloudflare.</p>`
     : "";
+  const legacy = cover.legacy.length
+    ? html`<p class="help">${cover.legacy.length === 1 ? "One day" : `${num(cover.legacy.length)} days`} in this period ${cover.legacy.length === 1 ? "was" : "were"} collected before the upgrade and ${cover.legacy.length === 1 ? "is" : "are"} too old to read again: verified and refused by site are zero there, and ${cover.legacy.length === 1 ? "it does" : "they do"} not count toward comparing periods.</p>`
+    : "";
   const gaps = cover.days
     ? html`${cover.collected.length < v.days ? html`<p class="help">Collected on ${num(cover.collected.length)} of the ${num(v.days)} days in this period. Days not collected are shown as gaps, not as zero.</p>` : ""}${c.ok ? "" : html`<p class="help">Change is not shown: it needs ${num(c.need)} days read in full in this period (there are ${num(c.curFull)}) and in the one before (${num(c.prevFull)}).</p>`}`
     : "";
@@ -145,6 +148,7 @@ export async function crawlersBody(db: D1Database, v: CrawlerView, configured: b
 ${status}
 ${short}
 ${stale}
+${legacy}
 ${tabs(v)}
 ${gaps}
 <div class="stats">
