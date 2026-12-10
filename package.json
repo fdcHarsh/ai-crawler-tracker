@@ -1,6 +1,6 @@
 {
   "name": "ai-crawler-tracker",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Daily counts of AI crawler visits to your Cloudflare sites, with real and fake crawlers told apart, on a Cloudflare Worker.",
   "license": "MIT",

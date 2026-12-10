@@ -41,8 +41,8 @@ describe("classify", () => {
   });
 
   it("tells scanner probes from pages", () => {
-    for (const p of ["/.env", "/app/.env.production", "/settings%2F.env", "/wp-config.php.old", "/actuator/env", "/.git/HEAD", "/docker-compose.yaml"]) expect(isProbe(p), p).toBe(true);
-    for (const p of ["/", "/blog/tax-update-october-2026/", "/services/transfer-pricing/", "/wp-content/uploads/2025/06/annual-report-2024.pdf", "/robots.txt", "/sitemap.xml"]) expect(isProbe(p), p).toBe(false);
+    for (const p of ["/graphql", "/secrets.json", "/config/database.yml", "/.aws/credentials", "/.env", "/app/.env.production", "/settings%2F.env", "/wp-config.php.old", "/actuator/env", "/.git/HEAD", "/docker-compose.yaml"]) expect(isProbe(p), p).toBe(true);
+    for (const p of ["/blog/how-to-use-supabase/", "/blog/graphql-vs-rest/", "/docs/credentials-and-secrets/", "/openapi.json", "/wp-json/wp/v2/posts", "/guides/firebase-hosting/", "/", "/blog/tax-update-october-2026/", "/services/transfer-pricing/", "/wp-content/uploads/2025/06/annual-report-2024.pdf", "/robots.txt", "/sitemap.xml"]) expect(isProbe(p), p).toBe(false);
   });
 
   it("matches IPv4 and IPv6 ranges", () => {
@@ -98,7 +98,8 @@ function fakeCloudflare(log: string[] = []) {
     { count: 20, dimensions: { userAgent: UA.oaiSearch, clientIP: "104.210.140.130", edgeResponseStatus: 200, clientRequestHTTPHost: "example.com", clientRequestPath: "/blog/a/" } },
     { count: 5, dimensions: { userAgent: UA.oaiSearch, clientIP: "104.210.140.131", edgeResponseStatus: 200, clientRequestHTTPHost: "example.com", clientRequestPath: "/_next/static/x.js" } },
     { count: 3, dimensions: { userAgent: UA.oaiSearch, clientIP: "9.9.9.9", edgeResponseStatus: 200, clientRequestHTTPHost: "example.com", clientRequestPath: "/" } },
-    { count: 8, dimensions: { userAgent: UA.gptbot, clientIP: "132.196.86.5", edgeResponseStatus: 403, clientRequestHTTPHost: "example.com", clientRequestPath: "/" } },
+    { count: 8, dimensions: { userAgent: UA.gptbot, clientIP: "132.196.86.5", edgeResponseStatus: 403, clientRequestHTTPHost: "example.com", clientRequestPath: "/", securityAction: "block" } },
+    { count: 4, dimensions: { userAgent: UA.gptbot, clientIP: "132.196.86.6", edgeResponseStatus: 403, clientRequestHTTPHost: "example.com", clientRequestPath: "/members/" } },
   ];
   return (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
@@ -133,9 +134,11 @@ describe("collectBotVisits", () => {
     await collectBotVisits({ CF_ANALYTICS_TOKEN: "t" }, d1, now, fakeCloudflare());
     const all = await botTotals(d1, "example.com", "2026-11-09", "2026-11-09", ["ai-search", "ai-user", "ai-training", "search", "seo", "preview", "other", "own"]);
     const by = Object.fromEntries(all.map((r) => [r.bot, r]));
-    expect(by["OAI-SearchBot"]).toMatchObject({ real: 25, read: 25, fake: 3, checked: 1 });
-    expect(by.GPTBot).toMatchObject({ real: 8, blocked: 8, fake: 0 });
-    expect(by["Meta-WebIndexer"]).toMatchObject({ real: 40, read: 40, checked: 0 });
+    expect(by["OAI-SearchBot"]).toMatchObject({ real: 25, verified: 25, read: 25, fake: 3, checked: 1 });
+    // A Cloudflare block and the site's own 403 are told apart.
+    expect(by.GPTBot).toMatchObject({ real: 12, verified: 12, blocked: 8, denied: 4, fake: 0 });
+    // No address list: counted, but unverified.
+    expect(by["Meta-WebIndexer"]).toMatchObject({ real: 40, verified: 0, read: 40, checked: 0 });
     expect(by.KimiBot).toMatchObject({ real: 0, fake: 10 });
     const pages = await botPages(d1, "example.com", "2026-11-09", "2026-11-09", ["ai-search"], false);
     expect(pages.map((p) => p.path)).toEqual(["/services/", "/blog/a/"]);
@@ -178,7 +181,7 @@ describe("collectBotVisits", () => {
     await collectBotVisits({ CF_ANALYTICS_TOKEN: "t" }, d1, now, noGptList);
     const all = await botTotals(d1, "example.com", "2026-11-09", "2026-11-09", ["ai-search", "ai-training"]);
     const by = Object.fromEntries(all.map((r) => [r.bot, r]));
-    expect(by.GPTBot).toMatchObject({ real: 8, checked: 0 });
+    expect(by.GPTBot).toMatchObject({ real: 12, verified: 0, checked: 0 });
     // A later day with the list read does not hide the unchecked one.
     await collectBotVisits({ CF_ANALYTICS_TOKEN: "t" }, d1, now, base);
     const two = await botTotals(d1, "example.com", "2026-11-09", "2026-11-13", ["ai-training"]);

@@ -1,60 +1,80 @@
 // Crawler visits to your sites, kept day by day.
 //
-// Cloudflare sees every request, including the ones it blocks before they
-// reach your origin, but keeps its analytics only 31 days on the Free plan.
-// The hourly cron (index.ts) reads each finished day from Cloudflare's
+// Cloudflare sees every request, including the ones it stops before they
+// reach your origin, but keeps its analytics only about a month on the Free
+// plan. The hourly cron (index.ts) reads each finished day from Cloudflare's
 // GraphQL analytics, names the crawler behind each request (classify.ts)
 // and stores per day:
-//   bot_daily  each crawler's visits, pages read, blocked and fakes (kept)
-//   bot_pages  the pages each crawler read or was refused (kept 13 months)
+//   bot_daily  each crawler's visits, pages read, stopped and suspicious
+//   bot_pages  the pages each crawler read or was refused (PAGES_KEEP_DAYS)
 //   bot_runs   which days are done, so a missed hour or a new site is caught
 //              up, oldest day first, while Cloudflare still has it
 // Each site needs an API token that can read its zone's analytics, kept as
 // a Worker secret (see config.ts). A site without one is skipped.
 //
+// Every visit under a crawler's name is one of:
+//   verified    from the addresses its operator publishes
+//   unverified  its operator publishes no list (or the list could not be
+//               read), so the name is taken on trust
+//   suspicious  from outside the operator's addresses, or a scanner request
+//               (secret files and the like) under a name that can't be checked
+//
 // Counts are Cloudflare's estimates from sampled requests, so a crawler with
 // a handful of visits is rough.
 
 import { AI_KINDS, ALL_SOURCES, CHECKED_FILTERS, UA_FILTERS, classify, fromOperator, isAsset, isProbe, loadNets, type Bot, type BotKind } from "./classify";
-
-import type { Site } from "./config";
+import { DEFAULT_LIMITS, type Limits, type Site } from "./config";
 
 export type BotSite = string;
 export type BotsEnv = Record<string, unknown>;
 
 const DAY_MS = 86_400_000;
-// Cloudflare answers for the last 31 days; the oldest whole day it still has.
+// Cloudflare answers for about the last month; the oldest whole day read.
 export const BACK_DAYS = 30;
 // A day is read an hour after it ends, once Cloudflare has all of it.
 const SETTLE_MS = 3_600_000;
-export const PAGES_KEEP_DAYS = 400;
-// Days read per site per run (two Cloudflare calls each, more on a busy day).
-const DAYS_PER_RUN = 4;
-// Cloudflare calls per site per run at most, so one busy site's backfill
-// cannot use up another site's share; days left over are read next hour.
-const CALLS_PER_SITE = 30;
 // A day with more kinds of request than one answer holds is read again in
 // halves, down to this window.
 const MIN_WINDOW_MS = 3_600_000;
-// Pages kept per crawler per day; the rest are summed into one line.
-const PAGES_PER_BOT = 150;
+// Crawlers named only by a generic word ("Other: ...") kept per day; the rest
+// are summed into one line, so made-up user agents cannot fill the database.
+const OTHER_BOTS_PER_DAY = 50;
+export const MORE_OTHER_BOTS = "Other: (more bots)";
 export const ASSETS_PATH = "(images, scripts and styles)";
 export const OTHER_PAGES_PATH = "(other pages)";
+// Statements per D1 batch.
+const BATCH = 200;
+const CALL_TIMEOUT_MS = 25_000;
 
-const TABLES = [
-  "CREATE TABLE IF NOT EXISTS bot_daily (site TEXT NOT NULL, day TEXT NOT NULL, bot TEXT NOT NULL, operator TEXT NOT NULL, kind TEXT NOT NULL, checked INTEGER NOT NULL, requests INTEGER NOT NULL, real INTEGER NOT NULL, read INTEGER NOT NULL, blocked INTEGER NOT NULL, redirected INTEGER NOT NULL, not_found INTEGER NOT NULL, fake INTEGER NOT NULL, PRIMARY KEY (site, day, bot)) WITHOUT ROWID",
+// ------------------------------------------------------------- tables
+
+const SCHEMA = [
+  "CREATE TABLE IF NOT EXISTS bot_daily (site TEXT NOT NULL, day TEXT NOT NULL, bot TEXT NOT NULL, operator TEXT NOT NULL, kind TEXT NOT NULL, checked INTEGER NOT NULL, requests INTEGER NOT NULL, real INTEGER NOT NULL, read INTEGER NOT NULL, blocked INTEGER NOT NULL, redirected INTEGER NOT NULL, not_found INTEGER NOT NULL, fake INTEGER NOT NULL, verified INTEGER NOT NULL DEFAULT 0, denied INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (site, day, bot)) WITHOUT ROWID",
   "CREATE TABLE IF NOT EXISTS bot_pages (site TEXT NOT NULL, day TEXT NOT NULL, bot TEXT NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL, read INTEGER NOT NULL, blocked INTEGER NOT NULL, other INTEGER NOT NULL, PRIMARY KEY (site, day, bot, path)) WITHOUT ROWID",
   "CREATE TABLE IF NOT EXISTS bot_runs (site TEXT NOT NULL, day TEXT NOT NULL, at INTEGER NOT NULL, groups INTEGER NOT NULL, truncated INTEGER NOT NULL, PRIMARY KEY (site, day)) WITHOUT ROWID",
+  "CREATE INDEX IF NOT EXISTS bot_pages_day ON bot_pages (day)",
 ];
+// Columns added after 0.1.0, for databases made by it.
+const ADDED = [
+  ["verified", "ALTER TABLE bot_daily ADD COLUMN verified INTEGER NOT NULL DEFAULT 0"],
+  ["denied", "ALTER TABLE bot_daily ADD COLUMN denied INTEGER NOT NULL DEFAULT 0"],
+] as const;
 
-export async function withBotTables<T>(db: D1Database, fn: () => Promise<T>): Promise<T> {
-  try {
-    return await fn();
-  } catch (e) {
-    if (!/no such table/i.test(String(e))) throw e;
-    await db.batch(TABLES.map((sql) => db.prepare(sql)));
-    return fn();
+const ready = new WeakSet<D1Database>();
+
+// Creates or brings up to date the tables, once per database per isolate.
+export async function ensureSchema(db: D1Database): Promise<void> {
+  if (ready.has(db)) return;
+  await db.batch(SCHEMA.map((sql) => db.prepare(sql)));
+  const cols = await db.prepare("PRAGMA table_info(bot_daily)").all<{ name: string }>();
+  const have = new Set((cols.results ?? []).map((c) => c.name));
+  const missing = ADDED.filter(([c]) => !have.has(c));
+  if (missing.length) {
+    // Days Cloudflare still holds are read again, so they get the new
+    // columns; older days keep zeros there.
+    await db.batch([...missing.map(([, sql]) => db.prepare(sql)), db.prepare("DELETE FROM bot_runs WHERE day >= date('now', '-31 days')")]);
   }
+  ready.add(db);
 }
 
 const dayOf = (ms: number) => new Date(ms).toISOString().slice(0, 10);
@@ -72,19 +92,20 @@ export function daysToRead(now: number): string[] {
 
 // ------------------------------------------------------------- Cloudflare
 
-type Group = { count: number; dimensions: { userAgent: string; edgeResponseStatus: number; clientRequestHTTPHost: string; clientRequestPath: string; clientIP?: string } };
+type Group = { count: number; dimensions: { userAgent: string; edgeResponseStatus: number; clientRequestHTTPHost: string; clientRequestPath: string; securityAction?: string; clientIP?: string } };
 const ROW_LIMIT = 10_000;
 
 const QUERY = (withIp: boolean) => `query($zone: String!, $filter: ZoneHttpRequestsAdaptiveGroupsFilter_InputObject) {
   viewer { zones(filter: {zoneTag: $zone}) {
     httpRequestsAdaptiveGroups(limit: ${ROW_LIMIT}, filter: $filter, orderBy: [count_DESC]) {
-      count dimensions { userAgent edgeResponseStatus clientRequestHTTPHost clientRequestPath${withIp ? " clientIP" : ""} } } } } }`;
+      count dimensions { userAgent edgeResponseStatus clientRequestHTTPHost clientRequestPath securityAction${withIp ? " clientIP" : ""} } } } } }`;
 
 async function groups(token: string, zone: string, filter: Record<string, unknown>, withIp: boolean, fetchImpl: typeof fetch): Promise<Group[]> {
   const res = await fetchImpl("https://api.cloudflare.com/client/v4/graphql", {
     method: "POST",
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
     body: JSON.stringify({ query: QUERY(withIp), variables: { zone, filter } }),
+    signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
   });
   const body = (await res.json().catch(() => null)) as { data?: { viewer?: { zones?: { httpRequestsAdaptiveGroups?: Group[] }[] } }; errors?: { message?: string }[] | null } | null;
   if (!res.ok || !body || body.errors?.length) {
@@ -93,15 +114,22 @@ async function groups(token: string, zone: string, filter: Record<string, unknow
   // An answer without the zone or its list is not a day with no visits: fail,
   // so the day is not marked done and is read again next hour.
   const list = body.data?.viewer?.zones?.[0]?.httpRequestsAdaptiveGroups;
-  if (!Array.isArray(list)) throw new Error("Cloudflare analytics: no answer for this site's zone (check the key can read it)");
+  if (!Array.isArray(list)) throw new Error("Cloudflare analytics: no answer for this site's zone (check the token can read it)");
   return list;
 }
 
+// Cloudflare's own security rules stopped the request (blocked it or showed
+// a challenge a crawler cannot pass), as opposed to the site answering 403.
+export const stoppedByCloudflare = (action: string | undefined): boolean => !!action && /block|challenge|deny|drop|connection_?close/i.test(action) && !/solved|bypass|allow|skip/i.test(action);
+
 // ------------------------------------------------------------- one day
 
-type Tally = { bot: Bot; checked: boolean; requests: number; real: number; read: number; blocked: number; redirected: number; notFound: number; fake: number; pages: Map<string, { read: number; blocked: number; other: number }> };
+type PageTally = { read: number; blocked: number; other: number };
+type Tally = { bot: Bot; checked: boolean; requests: number; verified: number; real: number; read: number; blocked: number; denied: number; redirected: number; notFound: number; fake: number; pages: Map<string, PageTally> };
 
 export type DayResult = { daily: Tally[]; groups: number; truncated: boolean };
+
+const newTally = (bot: Bot): Tally => ({ bot, checked: !!bot.ips?.length, requests: 0, verified: 0, real: 0, read: 0, blocked: 0, denied: 0, redirected: 0, notFound: 0, fake: 0, pages: new Map() });
 
 // Sums one day's groups. `checked` groups carry the client address and are
 // the crawlers whose operators publish theirs; the rest come from `plain`.
@@ -110,9 +138,9 @@ export function tallyDay(site: BotSite, plain: Group[], checked: Group[], nets: 
   const add = (g: Group, bot: Bot, genuine: boolean | null) => {
     const d = g.dimensions;
     let t = out.get(bot.name);
-    if (!t) out.set(bot.name, (t = { bot, checked: !!bot.ips?.length, requests: 0, real: 0, read: 0, blocked: 0, redirected: 0, notFound: 0, fake: 0, pages: new Map() }));
-    // An address list that could not be read leaves the visit unchecked, and
-    // the crawler's day is then not called address checked.
+    if (!t) out.set(bot.name, (t = newTally(bot)));
+    // An address list that could not be read leaves the visit unverified,
+    // and the crawler's day is then not called address checked.
     if (genuine === null) t.checked = false;
     const n = g.count;
     t.requests += n;
@@ -122,17 +150,20 @@ export function tallyDay(site: BotSite, plain: Group[], checked: Group[], nets: 
       return;
     }
     t.real += n;
+    if (genuine === true) t.verified += n;
     const s = d.edgeResponseStatus;
-    const read = (s >= 200 && s < 300) || s === 304;
-    if (read) t.read += n;
-    else if (s === 403) t.blocked += n;
+    const stopped = stoppedByCloudflare(d.securityAction);
+    const read = !stopped && ((s >= 200 && s < 300) || s === 304);
+    if (stopped) t.blocked += n;
+    else if (read) t.read += n;
+    else if (s === 401 || s === 403) t.denied += n;
     else if (s >= 300 && s < 400) t.redirected += n;
     else if (s === 404 || s === 410) t.notFound += n;
     const host = (d.clientRequestHTTPHost || site).toLowerCase();
     const path = isAsset(d.clientRequestPath) ? ASSETS_PATH : `${host === site ? "" : host}${d.clientRequestPath}`.slice(0, 300);
     const p = t.pages.get(path) ?? { read: 0, blocked: 0, other: 0 };
-    if (read) p.read += n;
-    else if (s === 403) p.blocked += n;
+    if (stopped) p.blocked += n;
+    else if (read) p.read += n;
     else p.other += n;
     t.pages.set(path, p);
   };
@@ -146,14 +177,36 @@ export function tallyDay(site: BotSite, plain: Group[], checked: Group[], nets: 
     if (!bot || bot.ips?.length || bot.kind === "own") continue;
     add(g, bot, null);
   }
-  return out;
+  return capOthers(out);
 }
 
+// Keeps the busiest OTHER_BOTS_PER_DAY generic names and sums the rest.
+function capOthers(all: Map<string, Tally>): Map<string, Tally> {
+  const others = [...all.values()].filter((t) => t.bot.name.startsWith("Other: ")).sort((a, b) => b.requests - a.requests);
+  if (others.length <= OTHER_BOTS_PER_DAY) return all;
+  const more = newTally({ name: MORE_OTHER_BOTS, operator: "", kind: "other" });
+  for (const t of others.slice(OTHER_BOTS_PER_DAY)) {
+    all.delete(t.bot.name);
+    for (const k of ["requests", "verified", "real", "read", "blocked", "denied", "redirected", "notFound", "fake"] as const) more[k] += t[k];
+    for (const [path, p] of t.pages) {
+      const q = more.pages.get(path) ?? { read: 0, blocked: 0, other: 0 };
+      q.read += p.read;
+      q.blocked += p.blocked;
+      q.other += p.other;
+      more.pages.set(path, q);
+    }
+  }
+  more.checked = false;
+  all.set(MORE_OTHER_BOTS, more);
+  return all;
+}
+
+// `calls`/`limit`: Cloudflare calls used and allowed for this site this run.
 // `mayCut`: the day being read is the site's first this run, so if even a
-// whole run's calls cannot read it in full it is kept as counted low rather
-// than tried again for ever. A later day that runs out is left for next hour.
-// `keep`: calls held back for the day's second query.
-type Budget = { calls: number; mayCut: boolean; keep: number };
+// whole run's calls cannot read it in full it is kept and marked counted low
+// rather than tried again for ever. A later day that runs out is left for
+// next hour. `keep`: calls held back for the day's second query.
+type Budget = { calls: number; limit: number; mayCut: boolean; keep: number };
 class OutOfCalls extends Error {}
 const iso = (ms: number) => new Date(ms).toISOString().replace(".000", "");
 
@@ -161,7 +214,7 @@ const iso = (ms: number) => new Date(ms).toISOString().replace(".000", "");
 // a full answer is asked again in two halves until each half fits or is an
 // hour; `truncated` says an hour was still full and the day is undercounted.
 async function allGroups(token: string, zone: string, filter: Record<string, unknown>, from: number, to: number, withIp: boolean, fetchImpl: typeof fetch, budget: Budget): Promise<{ rows: Group[]; truncated: boolean }> {
-  const limit = CALLS_PER_SITE - budget.keep;
+  const limit = budget.limit - budget.keep;
   if (budget.calls >= limit) {
     if (budget.mayCut) return { rows: [], truncated: true };
     throw new OutOfCalls();
@@ -181,18 +234,18 @@ async function allGroups(token: string, zone: string, filter: Record<string, unk
   return { rows: [...a.rows, ...b.rows], truncated: a.truncated || b.truncated };
 }
 
-async function readDay(token: string, zone: string, site: BotSite, day: string, nets: Awaited<ReturnType<typeof loadNets>>, fetchImpl: typeof fetch, budget: Budget): Promise<DayResult> {
+async function readDay(token: string, s: Site, day: string, nets: Awaited<ReturnType<typeof loadNets>>, fetchImpl: typeof fetch, budget: Budget): Promise<DayResult> {
   const from = Date.parse(`${day}T00:00:00Z`);
-  const base = { requestSource: "eyeball" };
+  const base: Record<string, unknown> = { requestSource: "eyeball", ...(s.hosts ? { clientRequestHTTPHost_in: s.hosts } : {}) };
   budget.keep = 1;
-  const plain = await allGroups(token, zone, { ...base, OR: [...UA_FILTERS.map((p) => ({ userAgent_like: p })), { verifiedBotCategory_neq: "" }] }, from, from + DAY_MS, false, fetchImpl, budget);
+  const plain = await allGroups(token, s.zone, { ...base, OR: [...UA_FILTERS.map((p) => ({ userAgent_like: p })), { verifiedBotCategory_neq: "" }] }, from, from + DAY_MS, false, fetchImpl, budget);
   budget.keep = 0;
-  const checked = await allGroups(token, zone, { ...base, OR: CHECKED_FILTERS.map((p) => ({ userAgent_like: p })) }, from, from + DAY_MS, true, fetchImpl, budget);
-  const tally = tallyDay(site, plain.rows, checked.rows, nets);
+  const checked = await allGroups(token, s.zone, { ...base, OR: CHECKED_FILTERS.map((p) => ({ userAgent_like: p })) }, from, from + DAY_MS, true, fetchImpl, budget);
+  const tally = tallyDay(s.site, plain.rows, checked.rows, nets);
   return { daily: [...tally.values()], groups: plain.rows.length + checked.rows.length, truncated: plain.truncated || checked.truncated };
 }
 
-function statements(db: D1Database, site: BotSite, day: string, r: DayResult, at: number): D1PreparedStatement[] {
+function statements(db: D1Database, site: BotSite, day: string, r: DayResult, at: number, pagesPerBot: number): D1PreparedStatement[] {
   const out: D1PreparedStatement[] = [
     db.prepare("DELETE FROM bot_daily WHERE site = ?1 AND day = ?2").bind(site, day),
     db.prepare("DELETE FROM bot_pages WHERE site = ?1 AND day = ?2").bind(site, day),
@@ -200,12 +253,12 @@ function statements(db: D1Database, site: BotSite, day: string, r: DayResult, at
   for (const t of r.daily) {
     out.push(
       db
-        .prepare("INSERT INTO bot_daily (site, day, bot, operator, kind, checked, requests, real, read, blocked, redirected, not_found, fake) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)")
-        .bind(site, day, t.bot.name, t.bot.operator, t.bot.kind, t.checked ? 1 : 0, t.requests, t.real, t.read, t.blocked, t.redirected, t.notFound, t.fake),
+        .prepare("INSERT INTO bot_daily (site, day, bot, operator, kind, checked, requests, real, read, blocked, redirected, not_found, fake, verified, denied) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)")
+        .bind(site, day, t.bot.name, t.bot.operator, t.bot.kind, t.checked ? 1 : 0, t.requests, t.real, t.read, t.blocked, t.redirected, t.notFound, t.fake, t.verified, t.denied),
     );
     const pages = [...t.pages.entries()].sort((a, b) => b[1].read + b[1].blocked + b[1].other - (a[1].read + a[1].blocked + a[1].other));
-    const kept = pages.slice(0, PAGES_PER_BOT);
-    const rest = pages.slice(PAGES_PER_BOT).reduce((acc, [, p]) => ({ read: acc.read + p.read, blocked: acc.blocked + p.blocked, other: acc.other + p.other }), { read: 0, blocked: 0, other: 0 });
+    const kept = pages.slice(0, pagesPerBot);
+    const rest = pages.slice(pagesPerBot).reduce((acc, [, p]) => ({ read: acc.read + p.read, blocked: acc.blocked + p.blocked, other: acc.other + p.other }), { read: 0, blocked: 0, other: 0 });
     if (rest.read + rest.blocked + rest.other) kept.push([OTHER_PAGES_PATH, rest]);
     for (const [path, p] of kept) {
       out.push(
@@ -221,116 +274,116 @@ function statements(db: D1Database, site: BotSite, day: string, r: DayResult, at
 
 export type CollectResult = { read: string[]; skipped: string[] };
 
-// Run by the hourly cron. Reads up to DAYS_PER_RUN missing days per site.
-export async function collectBotVisits(sites: readonly Site[], env: BotsEnv, db: D1Database, now: number, fetchImpl: typeof fetch = fetch): Promise<CollectResult> {
+// Run by the hourly cron. Reads up to `daysPerRun` missing days per site,
+// within one budget of Cloudflare calls shared by all sites.
+export async function collectBotVisits(sites: readonly Site[], env: BotsEnv, db: D1Database, now: number, fetchImpl: typeof fetch = fetch, limits: Limits = DEFAULT_LIMITS): Promise<CollectResult> {
+  await ensureSchema(db);
   const result: CollectResult = { read: [], skipped: [] };
   const wanted = daysToRead(now);
   let nets: Awaited<ReturnType<typeof loadNets>> | null = null;
   const failed: string[] = [];
-  for (const s of sites) {
-    const token = env[s.token];
-    if (typeof token !== "string" || !token) {
-      result.skipped.push(`${s.site} (no ${s.token})`);
-      continue;
-    }
-    // One site's key failing does not stop the other site's days.
+  const keyed = sites.filter((s) => {
+    const ok = typeof env[s.token] === "string" && !!env[s.token];
+    if (!ok) result.skipped.push(`${s.site} (no ${s.token})`);
+    return ok;
+  });
+  // Each site gets an equal share, so one busy site cannot use up another's.
+  const share = Math.max(2, Math.floor(limits.callsPerRun / Math.max(1, keyed.length)));
+  for (const s of keyed) {
+    // One site's token failing does not stop the other sites' days.
     try {
-      await collectSite(s, token, db, wanted, now, fetchImpl, { calls: 0, mayCut: true, keep: 0 }, async () => (nets ??= await loadNets(ALL_SOURCES, fetchImpl)), result);
+      await collectSite(s, env[s.token] as string, db, wanted, now, fetchImpl, { calls: 0, limit: share, mayCut: true, keep: 0 }, async () => (nets ??= await loadNets(ALL_SOURCES, fetchImpl)), result, limits);
     } catch (e) {
       failed.push(`${s.site}: ${String(e).slice(0, 200)}`);
     }
   }
-  const cutoff = dayOf(now - PAGES_KEEP_DAYS * DAY_MS);
-  await withBotTables(db, () => db.prepare("DELETE FROM bot_pages WHERE day < ?1").bind(cutoff).run());
+  const cutoff = dayOf(now - limits.pagesKeepDays * DAY_MS);
+  await db.prepare("DELETE FROM bot_pages WHERE day < ?1").bind(cutoff).run();
   // The cron run is marked failed, so the Worker logs show it.
   if (failed.length) throw new Error(failed.join("; "));
   return result;
 }
 
-async function collectSite(s: Site, token: string, db: D1Database, wanted: string[], now: number, fetchImpl: typeof fetch, budget: Budget, getNets: () => Promise<Awaited<ReturnType<typeof loadNets>>>, result: CollectResult): Promise<void> {
-  const done = await withBotTables(db, async () => {
-    const rows = await db.prepare("SELECT day FROM bot_runs WHERE site = ?1 AND day >= ?2").bind(s.site, wanted[0] ?? "9999").all<{ day: string }>();
-    return new Set((rows.results ?? []).map((r) => r.day));
-  });
-  const missing = wanted.filter((d) => !done.has(d)).slice(0, DAYS_PER_RUN);
+async function collectSite(s: Site, token: string, db: D1Database, wanted: string[], now: number, fetchImpl: typeof fetch, budget: Budget, getNets: () => Promise<Awaited<ReturnType<typeof loadNets>>>, result: CollectResult, limits: Limits): Promise<void> {
+  const rows = await db.prepare("SELECT day FROM bot_runs WHERE site = ?1 AND day >= ?2").bind(s.site, wanted[0] ?? "9999").all<{ day: string }>();
+  const done = new Set((rows.results ?? []).map((r) => r.day));
+  const missing = wanted.filter((d) => !done.has(d)).slice(0, limits.daysPerRun);
   if (!missing.length) return;
   const nets = await getNets();
   for (const [i, day] of missing.entries()) {
     budget.mayCut = i === 0;
     let r: DayResult;
     try {
-      r = await readDay(token, s.zone, s.site, day, nets, fetchImpl, budget);
+      r = await readDay(token, s, day, nets, fetchImpl, budget);
     } catch (e) {
       if (e instanceof OutOfCalls) break;
       throw e;
     }
-    const all = statements(db, s.site, day, r, now);
+    const all = statements(db, s.site, day, r, now, limits.pagesPerBot);
     // The day's lines go in batches; bot_runs is last, so a day cut short
     // is read again next hour.
-    for (let i = 0; i < all.length; i += 80) await db.batch(all.slice(i, i + 80));
+    for (let j = 0; j < all.length; j += BATCH) await db.batch(all.slice(j, j + BATCH));
     result.read.push(`${s.site} ${day}`);
   }
 }
 
 // ------------------------------------------------------------- reading
 
-export type BotTotal = { bot: string; operator: string; kind: BotKind; checked: number; requests: number; real: number; read: number; blocked: number; redirected: number; not_found: number; fake: number };
+export type BotTotal = { bot: string; operator: string; kind: BotKind; checked: number; requests: number; verified: number; real: number; read: number; blocked: number; denied: number; redirected: number; not_found: number; fake: number };
 export type BotDay = { day: string; real: number; read: number; blocked: number; fake: number };
 export type BotPage = { path: string; read: number; blocked: number; other: number; bots: string };
 
 const kindsIn = (kinds: readonly BotKind[]) => kinds.map((k) => `'${k.replace(/[^a-z-]/g, "")}'`).join(",");
 
 export async function botTotals(db: D1Database, site: BotSite, from: string, to: string, kinds: readonly BotKind[]): Promise<BotTotal[]> {
-  return withBotTables(db, async () => {
-    const r = await db
-      .prepare(
-        `SELECT bot, MAX(operator) AS operator, MAX(kind) AS kind, MIN(checked) AS checked, SUM(requests) AS requests, SUM(real) AS real, SUM(read) AS read, SUM(blocked) AS blocked, SUM(redirected) AS redirected, SUM(not_found) AS not_found, SUM(fake) AS fake FROM bot_daily WHERE site = ?1 AND day >= ?2 AND day <= ?3 AND kind IN (${kindsIn(kinds)}) GROUP BY bot ORDER BY real DESC, requests DESC`,
-      )
-      .bind(site, from, to)
-      .all<BotTotal>();
-    return r.results ?? [];
-  });
+  await ensureSchema(db);
+  const r = await db
+    .prepare(
+      `SELECT bot, MAX(operator) AS operator, MAX(kind) AS kind, MIN(checked) AS checked, SUM(requests) AS requests, SUM(verified) AS verified, SUM(real) AS real, SUM(read) AS read, SUM(blocked) AS blocked, SUM(denied) AS denied, SUM(redirected) AS redirected, SUM(not_found) AS not_found, SUM(fake) AS fake FROM bot_daily WHERE site = ?1 AND day >= ?2 AND day <= ?3 AND kind IN (${kindsIn(kinds)}) GROUP BY bot ORDER BY real DESC, requests DESC`,
+    )
+    .bind(site, from, to)
+    .all<BotTotal>();
+  return r.results ?? [];
 }
 
 export async function botDays(db: D1Database, site: BotSite, from: string, to: string, kinds: readonly BotKind[]): Promise<BotDay[]> {
-  return withBotTables(db, async () => {
-    const r = await db
-      .prepare(`SELECT day, SUM(real) AS real, SUM(read) AS read, SUM(blocked) AS blocked, SUM(fake) AS fake FROM bot_daily WHERE site = ?1 AND day >= ?2 AND day <= ?3 AND kind IN (${kindsIn(kinds)}) GROUP BY day ORDER BY day`)
-      .bind(site, from, to)
-      .all<BotDay>();
-    return r.results ?? [];
-  });
+  await ensureSchema(db);
+  const r = await db
+    .prepare(`SELECT day, SUM(real) AS real, SUM(read) AS read, SUM(blocked) AS blocked, SUM(fake) AS fake FROM bot_daily WHERE site = ?1 AND day >= ?2 AND day <= ?3 AND kind IN (${kindsIn(kinds)}) GROUP BY day ORDER BY day`)
+    .bind(site, from, to)
+    .all<BotDay>();
+  return r.results ?? [];
 }
 
 export async function botPages(db: D1Database, site: BotSite, from: string, to: string, kinds: readonly BotKind[], blocked: boolean, limit = 25): Promise<BotPage[]> {
-  return withBotTables(db, async () => {
-    const r = await db
-      .prepare(
-        `SELECT path, SUM(read) AS read, SUM(blocked) AS blocked, SUM(other) AS other, GROUP_CONCAT(DISTINCT CASE WHEN ${blocked ? "blocked" : "read"} > 0 THEN bot END) AS bots FROM bot_pages WHERE site = ?1 AND day >= ?2 AND day <= ?3 AND kind IN (${kindsIn(kinds)}) AND path <> ?4 GROUP BY path HAVING SUM(${blocked ? "blocked" : "read"}) > 0 ORDER BY SUM(${blocked ? "blocked" : "read"}) DESC LIMIT ?5`,
-      )
-      .bind(site, from, to, ASSETS_PATH, limit)
-      .all<BotPage>();
-    return r.results ?? [];
-  });
+  await ensureSchema(db);
+  const col = blocked ? "blocked" : "read";
+  const r = await db
+    .prepare(
+      `SELECT path, SUM(read) AS read, SUM(blocked) AS blocked, SUM(other) AS other, GROUP_CONCAT(DISTINCT CASE WHEN ${col} > 0 THEN bot END) AS bots FROM bot_pages WHERE site = ?1 AND day >= ?2 AND day <= ?3 AND kind IN (${kindsIn(kinds)}) AND path <> ?4 GROUP BY path HAVING SUM(${col}) > 0 ORDER BY SUM(${col}) DESC LIMIT ?5`,
+    )
+    .bind(site, from, to, ASSETS_PATH, limit)
+    .all<BotPage>();
+  return r.results ?? [];
 }
 
-export type BotCoverage = { days: number; first: string | null; last: string | null; lastAt: number | null; short: string[] };
+export type BotCoverage = { days: number; first: string | null; last: string | null; lastAt: number | null; short: string[]; collected: string[] };
 
-// Days collected, and the ones in [from, to] Cloudflare could not give in full.
+// Days collected in all, and in [from, to]: which ones, and which of those
+// Cloudflare could not give in full.
 export async function botCoverage(db: D1Database, site: BotSite, from = "", to = "9999"): Promise<BotCoverage> {
-  return withBotTables(db, async () => {
-    const r = await db.prepare("SELECT COUNT(*) AS days, MIN(day) AS first, MAX(day) AS last, MAX(at) AS lastAt FROM bot_runs WHERE site = ?1").bind(site).first<Omit<BotCoverage, "short">>();
-    const s = await db.prepare("SELECT day FROM bot_runs WHERE site = ?1 AND truncated = 1 AND day >= ?2 AND day <= ?3 ORDER BY day").bind(site, from, to).all<{ day: string }>();
-    return { ...(r ?? { days: 0, first: null, last: null, lastAt: null }), short: (s.results ?? []).map((x) => x.day) };
-  });
+  await ensureSchema(db);
+  const r = await db.prepare("SELECT COUNT(*) AS days, MIN(day) AS first, MAX(day) AS last, MAX(at) AS lastAt FROM bot_runs WHERE site = ?1").bind(site).first<Omit<BotCoverage, "short" | "collected">>();
+  const s = await db.prepare("SELECT day, truncated FROM bot_runs WHERE site = ?1 AND day >= ?2 AND day <= ?3 ORDER BY day").bind(site, from, to).all<{ day: string; truncated: number }>();
+  const rows = s.results ?? [];
+  return { ...(r ?? { days: 0, first: null, last: null, lastAt: null }), short: rows.filter((x) => x.truncated).map((x) => x.day), collected: rows.map((x) => x.day) };
 }
 
 // Every day's line per crawler of these kinds, for the CSV download.
 export async function botDailyRows(db: D1Database, site: BotSite, from: string, to: string, kinds: readonly BotKind[]): Promise<(BotTotal & { day: string })[]> {
-  return withBotTables(db, async () => {
-    const r = await db.prepare(`SELECT * FROM bot_daily WHERE site = ?1 AND day >= ?2 AND day <= ?3 AND kind IN (${kindsIn(kinds)}) ORDER BY day, real DESC`).bind(site, from, to).all<BotTotal & { day: string }>();
-    return r.results ?? [];
-  });
+  await ensureSchema(db);
+  const r = await db.prepare(`SELECT * FROM bot_daily WHERE site = ?1 AND day >= ?2 AND day <= ?3 AND kind IN (${kindsIn(kinds)}) ORDER BY day, real DESC`).bind(site, from, to).all<BotTotal & { day: string }>();
+  return r.results ?? [];
 }
 
 export { AI_KINDS };

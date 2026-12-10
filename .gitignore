@@ -3,6 +3,13 @@ node_modules/
 .dev.vars
 .env
 *.json.out
-/bots*.json
 docs/demo.html
 __pycache__/
+.dev.vars*
+!.dev.vars.example
+.env.*
+*.csv
+bots*.json
+*.bundle
+.DS_Store
+coverage/

@@ -1,0 +1,165 @@
+// Fixes from the 0.1.0 review: Access tokens, verification labels, budgets,
+// coverage, caps and the schema upgrade.
+import { describe, expect, it } from "vitest";
+import { verifyAccess } from "../src/access";
+import { loadNets } from "../src/classify";
+import { botCoverage, botTotals, collectBotVisits, ensureSchema, MORE_OTHER_BOTS, stoppedByCloudflare, tallyDay } from "../src/collect";
+import { parseLimits, parseSites } from "../src/config";
+import { compareOf, crawlerView, crawlersBody } from "../src/dashboard";
+import { guard, type Env } from "../src/index";
+import { sqliteD1 } from "./sqlite-d1";
+
+const enc = (o: unknown) => Buffer.from(typeof o === "string" ? o : JSON.stringify(o)).toString("base64url");
+
+async function accessFixture() {
+  const pair = (await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"])) as CryptoKeyPair;
+  const jwk = { ...(await crypto.subtle.exportKey("jwk", pair.publicKey)), kid: "k1" };
+  const sign = async (claims: Record<string, unknown>, kid = "k1") => {
+    const head = enc({ alg: "RS256", kid, typ: "JWT" });
+    const body = enc(claims);
+    const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", pair.privateKey, new TextEncoder().encode(`${head}.${body}`));
+    return `${head}.${body}.${Buffer.from(sig).toString("base64url")}`;
+  };
+  let certCalls = 0;
+  const fetchImpl = (async (input: RequestInfo | URL) => {
+    if (String(input) === "https://myteam.cloudflareaccess.com/cdn-cgi/access/certs") {
+      certCalls++;
+      return Response.json({ keys: [jwk] });
+    }
+    return new Response("nope", { status: 404 });
+  }) as typeof fetch;
+  return { sign, fetchImpl, calls: () => certCalls };
+}
+
+describe("Cloudflare Access sign-in", () => {
+  const now = Date.parse("2026-12-10T12:00:00Z");
+  const good = { iss: "https://myteam.cloudflareaccess.com", aud: ["aud-tag"], exp: now / 1000 + 600, email: "me@example.com" };
+
+  it("accepts a valid token and refuses forged, foreign, expired or missing ones", async () => {
+    const f = await accessFixture();
+    expect(await verifyAccess(await f.sign(good), "myteam", "aud-tag", f.fetchImpl, now)).toBe("me@example.com");
+    expect(await verifyAccess(await f.sign({ ...good, aud: ["other-app"] }), "myteam", "aud-tag", f.fetchImpl, now)).toBeNull();
+    expect(await verifyAccess(await f.sign({ ...good, iss: "https://evil.cloudflareaccess.com" }), "myteam", "aud-tag", f.fetchImpl, now)).toBeNull();
+    expect(await verifyAccess(await f.sign({ ...good, exp: now / 1000 - 1 }), "myteam", "aud-tag", f.fetchImpl, now)).toBeNull();
+    expect(await verifyAccess(await f.sign(good, "unknown-kid"), "myteam", "aud-tag", f.fetchImpl, now)).toBeNull();
+    const t = await f.sign(good);
+    const forged = `${t.split(".")[0]}.${enc({ ...good, email: "attacker@example.com" })}.${t.split(".")[2]}`;
+    expect(await verifyAccess(forged, "myteam", "aud-tag", f.fetchImpl, now)).toBeNull();
+    expect(await verifyAccess(null, "myteam", "aud-tag", f.fetchImpl, now)).toBeNull();
+    expect(await verifyAccess("not.a.jwt", "myteam", "aud-tag", f.fetchImpl, now)).toBeNull();
+  });
+
+  it("guards the dashboard with Access when it is set, whatever the password", async () => {
+    const f = await accessFixture();
+    const env = { DB: sqliteD1().d1, SITES: [], ACCESS_TEAM_DOMAIN: "myteam.cloudflareaccess.com", ACCESS_AUD: "aud-tag", DASHBOARD_PASSWORD: "pw" } as Env;
+    const req = (h: Record<string, string>) => new Request("https://tracker.example.workers.dev/", { headers: h });
+    expect((await guard(req({ authorization: `Basic ${btoa("x:pw")}` }), env, f.fetchImpl))?.status).toBe(403);
+    const token = await f.sign({ ...good, exp: Date.now() / 1000 + 600 });
+    expect(await guard(req({ "cf-access-jwt-assertion": token }), env, f.fetchImpl)).toBeNull();
+    expect((await guard(req({}), { ...env, ACCESS_AUD: "" }, f.fetchImpl))?.status).toBe(500);
+  });
+});
+
+describe("verification and status", () => {
+  it("treats an address list with no usable range as unreadable, not as empty", async () => {
+    const f = (async () => Response.json({ prefixes: [] })) as unknown as typeof fetch;
+    const nets = await loadNets(["https://openai.com/gptbot.json"], f);
+    expect(nets.get("https://openai.com/gptbot.json")).toBeNull();
+  });
+
+  it("tells Cloudflare's own blocks and challenges from other answers", () => {
+    for (const a of ["block", "managed_challenge", "jschallenge", "challenge"]) expect(stoppedByCloudflare(a), a).toBe(true);
+    for (const a of ["unknown", "", undefined, "challenge_solved", "skip", "allow", "log"]) expect(stoppedByCloudflare(a), String(a)).toBe(false);
+  });
+
+  it("sums made-up bot names past the daily cap into one line", () => {
+    const plain = Array.from({ length: 80 }, (_, i) => ({ count: 100 - i, dimensions: { userAgent: `Madeup${i}Bot/1.0`, edgeResponseStatus: 200, clientRequestHTTPHost: "example.com", clientRequestPath: "/" } }));
+    const out = tallyDay("example.com", plain, [], new Map());
+    expect(out.size).toBe(51);
+    const more = out.get(MORE_OTHER_BOTS)!;
+    expect(more.requests).toBe(plain.slice(50).reduce((a, g) => a + g.count, 0));
+  });
+});
+
+describe("collecting", () => {
+  const now = Date.parse("2026-12-09T03:00:00Z");
+  const empty = (log: { zone: string; filter: Record<string, unknown> }[]) =>
+    (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).includes("graphql")) return Response.json({ prefixes: [{ ipv4Prefix: "1.1.1.0/24" }] });
+      const b = JSON.parse(String(init?.body)) as { variables: { zone: string; filter: Record<string, unknown> } };
+      log.push(b.variables);
+      return Response.json({ data: { viewer: { zones: [{ httpRequestsAdaptiveGroups: [] }] } }, errors: null });
+    }) as typeof fetch;
+
+  it("asks only for the hosts a site lists", async () => {
+    const log: { zone: string; filter: Record<string, unknown> }[] = [];
+    const sites = parseSites([{ host: "example.com", zone: "a".repeat(32), hosts: ["example.com", "www.example.com"] }]);
+    await collectBotVisits(sites, { CF_ANALYTICS_TOKEN: "t" }, sqliteD1().d1, now, empty(log), { ...parseLimits({}), daysPerRun: 1 });
+    expect(log.length).toBe(2);
+    for (const v of log) expect(v.filter.clientRequestHTTPHost_in).toEqual(["example.com", "www.example.com"]);
+  });
+
+  it("shares one call budget between all sites", async () => {
+    const log: { zone: string; filter: Record<string, unknown> }[] = [];
+    const full = Array.from({ length: 10_000 }, (_, i) => ({ count: 1, dimensions: { userAgent: "x", edgeResponseStatus: 200, clientRequestHTTPHost: "example.com", clientRequestPath: `/p${i}` } }));
+    const busy = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).includes("graphql")) return Response.json({ prefixes: [{ ipv4Prefix: "1.1.1.0/24" }] });
+      log.push(JSON.parse(String(init?.body)).variables);
+      return Response.json({ data: { viewer: { zones: [{ httpRequestsAdaptiveGroups: full }] } }, errors: null });
+    }) as typeof fetch;
+    const sites = parseSites([{ host: "a.example.com", zone: "a".repeat(32) }, { host: "b.example.com", zone: "b".repeat(32) }, { host: "c.example.com", zone: "c".repeat(32) }]);
+    await collectBotVisits(sites, { CF_ANALYTICS_TOKEN: "t" }, sqliteD1().d1, now, busy, { ...parseLimits({}), callsPerRun: 30 });
+    expect(log.length).toBeLessThanOrEqual(30);
+    for (const z of ["a", "b", "c"]) expect(log.filter((v) => v.zone === z.repeat(32)).length).toBeLessThanOrEqual(10);
+  });
+
+  it("rejects limits out of range", () => {
+    expect(() => parseLimits({ MAX_ANALYTICS_CALLS_PER_RUN: "0" })).toThrow(/from 2/);
+    expect(parseLimits({ DAYS_PER_RUN: "2", PAGES_KEEP_DAYS: "90" })).toMatchObject({ daysPerRun: 2, pagesKeepDays: 90 });
+  });
+});
+
+describe("schema upgrade", () => {
+  it("adds the new columns to a 0.1.0 database and keeps its rows", async () => {
+    const { d1, db } = sqliteD1();
+    db.exec("CREATE TABLE bot_daily (site TEXT NOT NULL, day TEXT NOT NULL, bot TEXT NOT NULL, operator TEXT NOT NULL, kind TEXT NOT NULL, checked INTEGER NOT NULL, requests INTEGER NOT NULL, real INTEGER NOT NULL, read INTEGER NOT NULL, blocked INTEGER NOT NULL, redirected INTEGER NOT NULL, not_found INTEGER NOT NULL, fake INTEGER NOT NULL, PRIMARY KEY (site, day, bot)) WITHOUT ROWID");
+    db.exec("INSERT INTO bot_daily VALUES ('example.com','2026-12-01','GPTBot','OpenAI','ai-training',1,5,5,5,0,0,0,0)");
+    db.exec("CREATE TABLE bot_runs (site TEXT NOT NULL, day TEXT NOT NULL, at INTEGER NOT NULL, groups INTEGER NOT NULL, truncated INTEGER NOT NULL, PRIMARY KEY (site, day)) WITHOUT ROWID");
+    const recent = new Date(Date.now() - 2 * 86_400_000).toISOString().slice(0, 10);
+    db.prepare("INSERT INTO bot_runs VALUES ('example.com', ?, 0, 1, 0), ('example.com', '2020-01-01', 0, 1, 0)").run(recent);
+    await ensureSchema(d1);
+    // Days Cloudflare still has are read again for the new columns.
+    expect(db.prepare("SELECT day FROM bot_runs").all().map((r) => (r as { day: string }).day)).toEqual(["2020-01-01"]);
+    const rows = await botTotals(d1, "example.com", "2026-12-01", "2026-12-01", ["ai-training"]);
+    expect(rows[0]).toMatchObject({ bot: "GPTBot", real: 5, verified: 0, denied: 0 });
+  });
+});
+
+describe("coverage", () => {
+  it("compares only when both periods were mostly collected", () => {
+    expect(compareOf(30, 30, 5).ok).toBe(false);
+    expect(compareOf(30, 30, 24).ok).toBe(true);
+    expect(compareOf(30, 23, 30).ok).toBe(false);
+  });
+
+  it("shows missing days as gaps and leaves out growth it cannot back", async () => {
+    const { d1, db } = sqliteD1();
+    await ensureSchema(d1);
+    const now = Date.parse("2026-12-10T12:00:00Z");
+    // 30 days now at 20 a day; only 5 days collected before, also at 20.
+    const add = (day: string) => {
+      db.prepare("INSERT INTO bot_daily (site, day, bot, operator, kind, checked, requests, real, read, blocked, redirected, not_found, fake, verified, denied) VALUES ('example.com', ?, 'OAI-SearchBot', 'OpenAI', 'ai-search', 1, 20, 20, 20, 0, 0, 0, 0, 20, 0)").run(day);
+      db.prepare("INSERT INTO bot_runs VALUES ('example.com', ?, 0, 1, 0)").run(day);
+    };
+    for (let i = 1; i <= 30; i++) if (i !== 3) add(new Date(now - i * 86_400_000).toISOString().slice(0, 10));
+    for (let i = 31; i <= 35; i++) add(new Date(now - i * 86_400_000).toISOString().slice(0, 10));
+    const v = crawlerView(new URL("https://t.example/?days=30"), ["example.com"]);
+    const body = (await crawlersBody(d1, v, true, now)).value;
+    expect(body).toContain("Collected on 29 of the 30 days");
+    expect(body).toContain("not collected");
+    expect(body).not.toMatch(/\+\d+%/);
+    expect(body).toContain("not enough collected days to compare");
+    const cover = await botCoverage(d1, "example.com", "2026-11-10", "2026-12-09");
+    expect(cover.collected.length).toBe(29);
+  });
+});

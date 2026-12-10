@@ -34,30 +34,36 @@ def classify(ua):
 
 _nets = {}
 def _load(src):
+    """The operator's ranges, or None when the list can't be read or holds none."""
     if src in _nets: return _nets[src]
-    if "://" not in src:
-        nets = [ipaddress.ip_network(src)]
-    else:
-        data = json.loads(urllib.request.urlopen(urllib.request.Request(src, headers={"User-Agent": "ai-crawler-tracker"}), timeout=30).read())
-        nets = [ipaddress.ip_network(p.get("ipv4Prefix") or p.get("ipv6Prefix")) for p in data["prefixes"]]
-    _nets[src] = nets; return nets
+    try:
+        if "://" not in src:
+            nets = [ipaddress.ip_network(src)]
+        else:
+            data = json.loads(urllib.request.urlopen(urllib.request.Request(src, headers={"User-Agent": "ai-crawler-tracker"}), timeout=30).read())
+            nets = []
+            for p in data.get("prefixes") or []:
+                try: nets.append(ipaddress.ip_network(p.get("ipv4Prefix") or p.get("ipv6Prefix")))
+                except (ValueError, TypeError): pass
+    except Exception:
+        nets = []
+    _nets[src] = nets or None; return _nets[src]
 
 def from_operator(bot, ip):
-    """True / False, or None when the operator publishes no list."""
+    """True / False, or None when it can't be told (no list, or a list that
+    could not be read); as fromOperator in src/classify.ts."""
     srcs = bot.get("ips")
     if not srcs: return None
-    a = ipaddress.ip_address(ip)
-    return any(a in n for s in srcs for n in _load(s) if n.version == a.version)
+    try: a = ipaddress.ip_address(ip)
+    except ValueError: return False
+    lists = [_load(s) for s in srcs]
+    hit = any(a in n for l in lists if l for n in l if n.version == a.version)
+    if any(l is None for l in lists): return True if hit else None
+    return hit
 
-# Paths that only scanners ask for (secret files, server internals). Many
-# scanners borrow AI crawler names, so these are counted apart.
-PROBE = re.compile(r"(^|/|%2f)\.(env|git|aws|docker|vercel|netlify|terraform|firebaserc|amplifyrc|dev\.vars|bashrc|ssh|npmrc|htpasswd)"
-                   r"|\.env\b|env\.|wp-config|\.(key|pem|bak|old|sql|tfstate)$|secret|credential|service-account|sa\.json|gc-service"
-                   r"|actuator|/proc/|phpinfo|info\.php|docker-compose|compose\.ya?ml|fly\.toml|railway\.toml|vercel\.json|nuxt\.config"
-                   r"|local_settings|settings\.py|settings\.local|/debug/|_profiler|telescope|graphql|/v1/auth|jwks|lookup-self|litellm"
-                   r"|nacos|userfiles|fileview|\.\./|\.\.\.\.|config\.(json|toml|ya?ml|php|js)|/config/|/conf/|prerender-manifest"
-                   r"|required-server-files|private-key|/api/(v\d/)?(config|env|account|console|system)|openapi\.json|_payload\.json"
-                   r"|/wp-json|/wp-admin|/wp-login|xmlrpc|cgi-bin|/admin%2f|supabase|prisma|firebase|\.ya?ml$|\.toml$", re.I)
+# Paths only scanners ask for (secret files, server internals): the "probes"
+# list in known-bots.json, the same one the Worker uses.
+PROBES = [re.compile(p, re.I) for p in LIST["probes"]]
 
 def is_probe(path):
-    return bool(PROBE.search(path or ""))
+    return any(p.search(path or "") for p in PROBES)

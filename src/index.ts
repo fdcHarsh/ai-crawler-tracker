@@ -1,22 +1,28 @@
 // The Worker: an hourly cron reads yesterday's (and any missing) crawler
-// visits from Cloudflare into D1, and a small password-protected dashboard
-// shows them.
+// visits from Cloudflare into D1, and a small dashboard, behind a password
+// or Cloudflare Access, shows them.
 //
 //   GET /             the dashboard (?site=&days=&group=)
 //   GET /export.csv   the same period, one line per day and crawler
 
+import { verifyAccess } from "./access";
 import { collectBotVisits } from "./collect";
-import { ConfigError, parseSites, type Site } from "./config";
+import { ConfigError, parseLimits, parseSites, type Site } from "./config";
 import { configuredSites, crawlerView, crawlersBody, crawlersCsv, page } from "./dashboard";
 import { html } from "./html";
 
 export interface Env {
   DB: D1Database;
   SITES: unknown;
-  // HTTP Basic password for the dashboard. Leave it unset only when
-  // Cloudflare Access (or similar) guards the Worker, and set DASHBOARD_PUBLIC.
+  // Sign-in, one of:
+  //   ACCESS_TEAM_DOMAIN + ACCESS_AUD: Cloudflare Access guards the Worker,
+  //     and every request's Access token is checked here too.
+  //   DASHBOARD_PASSWORD: HTTP Basic sign-in with this password.
+  ACCESS_TEAM_DOMAIN?: string;
+  ACCESS_AUD?: string;
   DASHBOARD_PASSWORD?: string;
-  DASHBOARD_PUBLIC?: string;
+  // Optional Workers rate limiting binding: slows password guessing.
+  AUTH_LIMITER?: RateLimit;
   [secret: string]: unknown;
 }
 
@@ -46,11 +52,23 @@ async function sameSecret(a: string, b: string): Promise<boolean> {
 }
 
 // null: let the request in; otherwise the answer to send.
-export async function guard(request: Request, env: Env): Promise<Response | null> {
+export async function guard(request: Request, env: Env, fetchImpl: typeof fetch = fetch): Promise<Response | null> {
+  const team = typeof env.ACCESS_TEAM_DOMAIN === "string" ? env.ACCESS_TEAM_DOMAIN.trim() : "";
+  const aud = typeof env.ACCESS_AUD === "string" ? env.ACCESS_AUD.trim() : "";
+  if (team || aud) {
+    if (!team || !aud) return message(500, "Check the Settings", "Cloudflare Access sign-in needs both ACCESS_TEAM_DOMAIN and ACCESS_AUD.");
+    try {
+      if ((await verifyAccess(request.headers.get("cf-access-jwt-assertion"), team, aud, fetchImpl)) !== null) return null;
+    } catch (e) {
+      console.error("Access check failed", String(e).slice(0, 200));
+      return message(503, "Sign-in Unavailable", "The Cloudflare Access keys could not be read. Try again in a minute.");
+    }
+    return message(403, "Not Signed In", "Open this dashboard through its Cloudflare Access address and sign in there.");
+  }
   const password = typeof env.DASHBOARD_PASSWORD === "string" ? env.DASHBOARD_PASSWORD : "";
   if (!password) {
-    if (env.DASHBOARD_PUBLIC === "true") return null;
-    return message(503, "Dashboard Locked", "Set the DASHBOARD_PASSWORD secret (wrangler secret put DASHBOARD_PASSWORD), or put Cloudflare Access in front of this Worker and set DASHBOARD_PUBLIC to \"true\".");
+    const old = env.DASHBOARD_PUBLIC === "true" ? " DASHBOARD_PUBLIC is no longer supported: it turned sign-in off without checking that Cloudflare Access let the request through." : "";
+    return message(503, "Dashboard Locked", `Set the DASHBOARD_PASSWORD secret, or set ACCESS_TEAM_DOMAIN and ACCESS_AUD to check Cloudflare Access sign-ins. See the README.${old}`);
   }
   const auth = request.headers.get("authorization") ?? "";
   const m = /^Basic\s+([A-Za-z0-9+/=]+)$/i.exec(auth);
@@ -63,7 +81,14 @@ export async function guard(request: Request, env: Env): Promise<Response | null
       given = "";
     }
   }
-  if (given && (await sameSecret(given, password))) return null;
+  if (given) {
+    if (env.AUTH_LIMITER) {
+      const ip = request.headers.get("cf-connecting-ip") ?? "unknown";
+      const { success } = await env.AUTH_LIMITER.limit({ key: `auth:${ip}` });
+      if (!success) return message(429, "Too Many Tries", "Wait a minute and try again.", { "retry-after": "60" });
+    }
+    if (await sameSecret(given, password)) return null;
+  }
   return message(401, "Sign In", "This dashboard needs its password.", { "www-authenticate": 'Basic realm="AI crawler tracker", charset="UTF-8"' });
 }
 
@@ -83,6 +108,7 @@ export async function handle(request: Request, env: Env, now = Date.now()): Prom
   let sites: Site[];
   try {
     sites = parseSites(env.SITES);
+    parseLimits(env);
   } catch (e) {
     if (e instanceof ConfigError) return message(500, "Check the Settings", e.message);
     throw e;
@@ -101,7 +127,7 @@ export async function handle(request: Request, env: Env, now = Date.now()): Prom
 export default {
   fetch: (request: Request, env: Env) => handle(request, env),
   async scheduled(_event: ScheduledController, env: Env): Promise<void> {
-    const r = await collectBotVisits(parseSites(env.SITES), env, env.DB, Date.now());
+    const r = await collectBotVisits(parseSites(env.SITES), env, env.DB, Date.now(), fetch, parseLimits(env));
     console.log(JSON.stringify({ read: r.read, skipped: r.skipped }));
   },
 } satisfies ExportedHandler<Env>;
