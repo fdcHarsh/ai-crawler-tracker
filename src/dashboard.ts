@@ -1,9 +1,10 @@
 // The dashboard: which bots and AI crawlers visit each site, what they read
-// and what Cloudflare refused them. The numbers come from collect.ts.
+// and what was refused them. The numbers come from collect.ts.
 
 import { html, Html } from "./html";
 import { AI_KINDS, KIND_LABELS, type BotKind } from "./classify";
-import { botCoverage, botDailyRows, botDays, botPages, botTotals, OTHER_PAGES_PATH, type BotSite, type BotTotal } from "./collect";
+import { botCoverage, botDailyRows, botDays, botPages, botPagesRead, botTotals, OTHER_PAGES_PATH, type BotSite, type BotTotal } from "./collect";
+import { DEFAULT_LIMITS } from "./config";
 
 export const CRAWLERS_PATH = "/";
 const DAY_MS = 86_400_000;
@@ -45,11 +46,26 @@ const shortDay = (day: string) => {
   return `${Number(d)} ${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][Number(m) - 1]}`;
 };
 
-function change(now: number, before: number | undefined): Html | string {
+// Change from the period before, from the average per collected day, and
+// only when both periods were read in full on most of their days. Without
+// that, a period that is mostly missing, counted low or still holding old
+// figures would look like growth or decline.
+export type Compare = { ok: boolean; need: number; curDays: number; prevDays: number; curFull: number; prevFull: number };
+export const MIN_COVERAGE = 0.8;
+
+export function compareOf(days: number, curDays: number, prevDays: number, curFull = curDays, prevFull = prevDays): Compare {
+  const need = Math.ceil(days * MIN_COVERAGE);
+  return { ok: curFull >= need && prevFull >= need, need, curDays, prevDays, curFull, prevFull };
+}
+
+function change(now: number, before: number | undefined, c: Compare): Html | string {
+  if (!c.ok) return "";
   if (!before) return now ? html`<span class="help">New</span>` : "";
-  const pct = Math.round(((now - before) / before) * 100);
+  const rate = now / c.curDays;
+  const prev = before / c.prevDays;
+  const pct = Math.round(((rate - prev) / prev) * 100);
   if (pct === 0) return html`<span class="help">Same</span>`;
-  return html`<span class="help">${pct > 0 ? "+" : ""}${pct}%</span>`;
+  return html`<span class="help" title="Average per collected day, against the period before">${pct > 0 ? "+" : ""}${pct}%</span>`;
 }
 
 function tabs(v: CrawlerView): Html {
@@ -59,15 +75,18 @@ function tabs(v: CrawlerView): Html {
     : ""}<div class="summary" style="margin:0" aria-label="Which bots">${(Object.keys(CRAWLER_GROUPS) as CrawlerGroup[]).map((g) => html`<a class="chip" href="${CRAWLERS_PATH}${query(v, { group: g })}"${on(g === v.group)}>${CRAWLER_GROUPS[g].label}</a>`)}</div><div class="summary" style="margin:0" aria-label="Period">${CRAWLER_WINDOWS.map((d) => html`<a class="chip" href="${CRAWLERS_PATH}${query(v, { days: d })}"${on(d === v.days)}>${d === 365 ? "Last Year" : `Last ${d} Days`}</a>`)}</div><span class="grow"></span><a class="button secondary" href="${CRAWLERS_PATH}export.csv${query(v)}" download>Download CSV</a></div>`;
 }
 
-function botTable(rows: BotTotal[], before: Map<string, BotTotal>): Html {
+const NA = html`<span class="nil" title="Its operator publishes no address list, so its visits cannot be verified">n/a</span>`;
+const zero = (n: number) => (n ? num(n) : html`<span class="nil">0</span>`);
+
+function botTable(rows: BotTotal[], before: Map<string, BotTotal>, c: Compare): Html {
   if (!rows.length) return html`<p class="card">No visits from these bots in this period.</p>`;
   return html`<div class="table-wrap"><table>
-<thead><tr><th scope="col">Crawler</th><th scope="col">Kind</th><th scope="col">Visits</th><th scope="col">Pages Read</th><th scope="col">Blocked</th><th scope="col">Redirected</th><th scope="col">Not Found</th><th scope="col">Fakes</th></tr></thead>
+<thead><tr><th scope="col">Crawler</th><th scope="col">Kind</th><th scope="col">Visits</th><th scope="col" title="From the addresses its operator publishes">Verified</th><th scope="col" title="Name taken on trust: no address list to check against">Unverified</th><th scope="col" title="2xx and 304 answers, for pages, images, scripts and styles alike">Successful Requests</th><th scope="col" title="Blocked or challenged by Cloudflare security rules">Stopped by Cloudflare</th><th scope="col" title="401 or 403 from the site, not from a Cloudflare rule">Refused by Site</th><th scope="col">Redirected</th><th scope="col">Not Found</th><th scope="col" title="A crawler's name from outside its operator's addresses, or scanner requests">Suspicious</th></tr></thead>
 <tbody>
-${rows.map(
-    (r) =>
-      html`<tr><td data-label="Crawler"><strong>${r.bot}</strong>${r.operator ? html`<span class="sub">${r.operator}</span>` : ""}</td><td data-label="Kind">${KIND_LABELS[r.kind] ?? r.kind}</td><td data-label="Visits">${num(r.real)} ${change(r.real, before.get(r.bot)?.real)}</td><td data-label="Pages Read">${num(r.read)}</td><td data-label="Blocked">${r.blocked ? html`<span class="pill pill-off">${num(r.blocked)}</span>` : "0"}</td><td data-label="Redirected">${num(r.redirected)}</td><td data-label="Not Found">${num(r.not_found)}</td><td data-label="Fakes">${r.fake ? num(r.fake) : html`<span class="nil">0</span>`}${r.checked ? "" : html`<span class="sub" title="This crawler's operator publishes no address list, so only scanner requests are counted as fakes">not address checked</span>`}</td></tr>`,
-  )}
+${rows.map((r) => {
+    const unverified = r.real - r.verified;
+    return html`<tr><td data-label="Crawler"><strong>${r.bot}</strong>${r.operator ? html`<span class="sub">${r.operator}</span>` : ""}</td><td data-label="Kind">${KIND_LABELS[r.kind] ?? r.kind}</td><td data-label="Visits">${num(r.real)} ${change(r.real, before.get(r.bot)?.real, c)}</td><td data-label="Verified">${r.verified || r.checked ? zero(r.verified) : NA}</td><td data-label="Unverified">${zero(unverified)}</td><td data-label="Successful Requests">${num(r.read)}</td><td data-label="Stopped by Cloudflare">${r.blocked ? html`<span class="pill pill-off">${num(r.blocked)}</span>` : zero(0)}</td><td data-label="Refused by Site">${zero(r.denied)}</td><td data-label="Redirected">${zero(r.redirected)}</td><td data-label="Not Found">${zero(r.not_found)}</td><td data-label="Suspicious">${zero(r.fake)}</td></tr>`;
+  })}
 </tbody></table></div>`;
 }
 
@@ -75,26 +94,32 @@ function pagesTable(title: string, note: string, rows: { path: string; n: number
   if (!rows.length) return html``;
   return html`<div class="sechead"><h2>${title}</h2><p>${note}</p></div><div class="table-wrap"><table>
 <thead><tr><th scope="col">Page</th><th scope="col">Visits</th><th scope="col">By</th></tr></thead>
-<tbody>${rows.map(
-    (r) =>
-      html`<tr><td data-label="Page">${r.path.startsWith("/") ? html`<a href="https://${site}${r.path}" rel="noopener noreferrer" target="_blank">${r.path}</a>` : r.path === OTHER_PAGES_PATH ? html`<span class="nil">${r.path}</span>` : r.path}</td><td data-label="Visits">${num(r.n)}</td><td data-label="By">${r.bots.split(",").slice(0, 5).join(", ")}${r.bots.split(",").length > 5 ? " and others" : ""}</td></tr>`,
-  )}</tbody></table></div>`;
+<tbody>${rows.map((r) => {
+    const bots = (r.bots ?? "").split(",").filter(Boolean);
+    return html`<tr><td data-label="Page">${r.path.startsWith("/") ? html`<a href="https://${site}${r.path}" rel="noopener noreferrer" target="_blank">${r.path}</a>` : r.path === OTHER_PAGES_PATH ? html`<span class="nil">${r.path}</span>` : r.path}</td><td data-label="Visits">${num(r.n)}</td><td data-label="By">${bots.slice(0, 5).join(", ")}${bots.length > 5 ? " and others" : ""}</td></tr>`;
+  })}</tbody></table></div>`;
 }
 
-export async function crawlersBody(db: D1Database, v: CrawlerView, configured: boolean, now = Date.now()): Promise<Html> {
+// `pagesKeepDays`: how long page lines are kept (PAGES_KEEP_DAYS); the pages
+// read are shown only for periods within it.
+export async function crawlersBody(db: D1Database, v: CrawlerView, configured: boolean, now = Date.now(), pagesKeepDays = DEFAULT_LIMITS.pagesKeepDays): Promise<Html> {
   const w = windowOf(v.days, now);
   const kinds = CRAWLER_GROUPS[v.group].kinds;
-  const [rows, prev, days, read, blocked, cover] = await Promise.all([
+  const [rows, prev, days, read, blocked, cover, prevCover, pagesRead] = await Promise.all([
     botTotals(db, v.site, w.from, w.to, kinds),
     botTotals(db, v.site, w.prevFrom, w.prevTo, kinds),
     botDays(db, v.site, w.from, w.to, kinds),
     botPages(db, v.site, w.from, w.to, kinds, false),
     botPages(db, v.site, w.from, w.to, kinds, true, 15),
     botCoverage(db, v.site, w.from, w.to),
+    botCoverage(db, v.site, w.prevFrom, w.prevTo),
+    v.days <= pagesKeepDays ? botPagesRead(db, v.site, w.from, w.to, kinds) : Promise.resolve(null),
   ]);
-  const sum = (k: "real" | "read" | "blocked" | "fake", list: BotTotal[]) => list.reduce((a, r) => a + (r[k] ?? 0), 0);
+  const c = compareOf(v.days, cover.collected.length, prevCover.collected.length, cover.full.length, prevCover.full.length);
+  const sum = (k: "real" | "verified" | "read" | "blocked" | "denied" | "fake", list: BotTotal[]) => list.reduce((a, r) => a + (r[k] ?? 0), 0);
   const stat = (n: number, label: string, small: Html | string) => html`<div class="stat"><b>${num(n)}</b><span>${label}</span><small>${small}</small></div>`;
   const byDay = new Map(days.map((d) => [d.day, d]));
+  const collected = new Set(cover.collected);
   const chartDays = v.days <= 90 ? Array.from({ length: v.days }, (_, i) => new Date(Date.parse(`${w.from}T00:00:00Z`) + i * DAY_MS).toISOString().slice(0, 10)) : [];
   const max = Math.max(1, ...chartDays.map((d) => byDay.get(d)?.real ?? 0));
   const every = Math.ceil(chartDays.length / 10);
@@ -104,35 +129,52 @@ export async function crawlersBody(db: D1Database, v: CrawlerView, configured: b
       ? html`<p class="notice" role="status">Collecting has started. The last 30 days are read from Cloudflare over the next few hours.</p>`
       : "";
   const short = cover.short.length
-    ? html`<p class="notice" role="status">On ${cover.short.length === 1 ? "one day" : `${num(cover.short.length)} days`} in this period (${cover.short.map(shortDay).join(", ")}) bots sent more different requests in an hour than Cloudflare reports at once, so those days are counted low.</p>`
+    ? html`<p class="notice" role="status">On ${cover.short.length === 1 ? "one day" : `${num(cover.short.length)} days`} in this period (${cover.short.map(shortDay).join(", ")}) not every request could be read from Cloudflare (too many different requests in an hour, or the run's calls ran out), so those days are counted low. Days cut short by calls are read again while Cloudflare still has them.</p>`
     : "";
+  const stale = cover.stale.length
+    ? html`<p class="notice" role="status">${cover.stale.length === 1 ? "One day" : `${num(cover.stale.length)} days`} in this period still ${cover.stale.length === 1 ? "shows" : "show"} figures collected before the upgrade, with verified and refused by site at zero. They are being read again from Cloudflare.</p>`
+    : "";
+  const legacy = cover.legacy.length
+    ? html`<p class="help">${cover.legacy.length === 1 ? "One day" : `${num(cover.legacy.length)} days`} in this period ${cover.legacy.length === 1 ? "was" : "were"} collected before the upgrade and ${cover.legacy.length === 1 ? "is" : "are"} too old to read again: verified and refused by site are zero there, and ${cover.legacy.length === 1 ? "it does" : "they do"} not count toward comparing periods.</p>`
+    : "";
+  const gaps = cover.days
+    ? html`${cover.collected.length < v.days ? html`<p class="help">Collected on ${num(cover.collected.length)} of the ${num(v.days)} days in this period. Days not collected are shown as gaps, not as zero.</p>` : ""}${c.ok ? "" : html`<p class="help">Change is not shown: it needs ${num(c.need)} days read in full in this period (there are ${num(c.curFull)}) and in the one before (${num(c.prevFull)}).</p>`}`
+    : "";
+  const total = sum("real", rows);
+  const verified = sum("verified", rows);
   const coverage = cover.first ? html`<p class="help">Collected for ${num(cover.days)} days, ${shortDay(cover.first)} to ${shortDay(cover.last ?? cover.first)}. Times are UTC days.</p>` : "";
   return html`<h1>Bots and AI Crawlers</h1>
-<p class="lede">Which bots visited ${v.site}, how many pages they read and what Cloudflare refused them. AI search and assistant crawlers (ChatGPT, Claude, Perplexity and others) are how AI tools find and quote the site. The numbers are read from Cloudflare each day, including requests Cloudflare blocks before they reach the site, and are Cloudflare's estimates from samples, so small numbers are rough.</p>
+<p class="lede">Which bots visited ${v.site}, how many pages they read and what was refused them. Visits are verified against the addresses each crawler's operator publishes where there is a list. The numbers are read from Cloudflare each day, including requests Cloudflare stops before they reach the site, and are Cloudflare's estimates from samples, so small numbers are rough. A crawler reading a page does not show that the page was indexed, quoted or used by an AI.</p>
 ${status}
 ${short}
+${stale}
+${legacy}
 ${tabs(v)}
+${gaps}
 <div class="stats">
-${stat(sum("real", rows), "Visits", change(sum("real", rows), sum("real", prev)))}
-${stat(sum("read", rows), "Pages Read", "answered with the page")}
-${stat(sum("blocked", rows), "Blocked by Cloudflare", "refused before the site")}
-${stat(sum("fake", rows), "Fakes", "others using these names")}
+${stat(total, "Visits", html`${num(verified)} verified, ${num(total - verified)} unverified ${change(total, sum("real", prev), c)}`)}
+${stat(sum("read", rows), "Successful Requests", pagesRead === null ? "2xx and 304, including images, scripts and styles" : html`2xx and 304; ${num(pagesRead)} of them pages, the rest images, scripts and styles`)}
+${stat(sum("blocked", rows), "Stopped by Cloudflare", html`blocked or challenged; ${num(sum("denied", rows))} more refused by the site`)}
+${stat(sum("fake", rows), "Suspicious", "borrowed names and scanner requests")}
 </div>
 ${chartDays.length
-    ? html`<section class="card"><div class="sechead" style="margin:0 0 12px"><h2>Visits per Day</h2><p>${CRAWLER_GROUPS[v.group].label}, not counting fakes</p></div>
-<div class="wkchart" style="grid-template-columns:repeat(${chartDays.length},1fr);gap:${chartDays.length > 31 ? 1 : 4}px" role="img" aria-label="${chartDays.map((d) => `${shortDay(d)}: ${byDay.get(d)?.real ?? 0}`).join("; ")}">${chartDays.map((d, i) => {
+    ? html`<section class="card"><div class="sechead" style="margin:0 0 12px"><h2>Visits per Day</h2><p>${CRAWLER_GROUPS[v.group].label}, not counting suspicious requests</p></div>
+<div class="wkchart" style="grid-template-columns:repeat(${chartDays.length},1fr);gap:${chartDays.length > 31 ? 1 : 4}px" role="img" aria-label="${chartDays.map((d) => `${shortDay(d)}: ${collected.has(d) ? byDay.get(d)?.real ?? 0 : "not collected"}`).join("; ")}">${chartDays.map((d, i) => {
         const n = byDay.get(d)?.real ?? 0;
-        return html`<div class="wkcol"><span class="bar${n ? "" : " zero"}" style="height:${Math.round((n / max) * 80)}%" title="${shortDay(d)}: ${num(n)}"></span><span class="wk">${i % every === 0 ? shortDay(d) : ""}</span></div>`;
+        const bar = collected.has(d)
+          ? html`<span class="bar${n ? "" : " zero"}" style="height:${Math.round((n / max) * 80)}%" title="${shortDay(d)}: ${num(n)}"></span>`
+          : html`<span class="bar gap" style="height:80%" title="${shortDay(d)}: not collected"></span>`;
+        return html`<div class="wkcol">${bar}<span class="wk">${i % every === 0 ? shortDay(d) : ""}</span></div>`;
       })}</div></section>`
     : ""}
-<div class="sechead"><h2>By Crawler</h2><p>Change is against the ${v.days} days before</p></div>
-${botTable(rows, new Map(prev.map((r) => [r.bot, r])))}
+<div class="sechead"><h2>By Crawler</h2><p>${c.ok ? html`Change is the average per collected day against the ${v.days} days before` : "No change shown: not enough collected days to compare"}</p></div>
+${botTable(rows, new Map(prev.map((r) => [r.bot, r])), c)}
 ${pagesTable("Pages They Read Most", "Answered with the page", read.map((r) => ({ path: r.path, n: r.read, bots: r.bots })), v.site)}
-${pagesTable("Pages Blocked", "Refused by Cloudflare", blocked.map((r) => ({ path: r.path, n: r.blocked, bots: r.bots })), v.site)}
+${pagesTable("Pages Stopped by Cloudflare", "Blocked or challenged by Cloudflare security rules", blocked.map((r) => ({ path: r.path, n: r.blocked, bots: r.bots })), v.site)}
 <details class="card"><summary>How These Are Counted</summary>
-<p><strong>Visits</strong> are requests from the crawler itself. Where its company publishes the addresses it crawls from (OpenAI, Anthropic, Perplexity, Google, Microsoft, Apple), only requests from those addresses count. <strong>Fakes</strong> are requests that give a crawler's name from elsewhere, and requests for secret files such as /.env, which only scanners ask for.</p>
-<p><strong>AI search</strong> crawlers index pages for AI answers (OAI-SearchBot for ChatGPT search, Claude-SearchBot, PerplexityBot). <strong>AI assistant, for a person</strong> means someone asked ChatGPT, Claude or Perplexity something and it opened the page there and then (ChatGPT-User, Claude-User, Perplexity-User). <strong>AI training</strong> crawlers collect text to train models (GPTBot, ClaudeBot, CCBot); the site's robots.txt asks them not to.</p>
-<p><strong>Blocked</strong> means the answer was 403, usually Cloudflare refusing the crawler before it reached the site. <strong>Redirected</strong> means a 3xx answer, such as an old address sent on to its new one.</p>
+<p><strong>Verified</strong> visits come from the addresses the crawler's operator publishes (OpenAI, Anthropic, Perplexity, Google, Microsoft, Apple). <strong>Unverified</strong> visits use a crawler's name where there is no list to check against (or the list could not be read that day), so the name is taken on trust. <strong>Suspicious</strong> requests give a crawler's name from outside its operator's addresses, or ask for secret files such as /.env, which only scanners do. Visits are verified plus unverified.</p>
+<p><strong>AI search</strong> crawlers index pages for AI answers (OAI-SearchBot for ChatGPT search, Claude-SearchBot, PerplexityBot). <strong>AI assistant, for a person</strong> means someone asked ChatGPT, Claude or Perplexity something and it opened the page there and then (ChatGPT-User, Claude-User, Perplexity-User). <strong>AI training</strong> crawlers collect text to train models (GPTBot, ClaudeBot, CCBot).</p>
+<p><strong>Stopped by Cloudflare</strong> means a Cloudflare security rule blocked the request or showed a challenge, which crawlers cannot pass. <strong>Refused by site</strong> means a 401 or 403 that did not come from a Cloudflare rule: your server, application or another firewall said no. <strong>Successful requests</strong> are 2xx and 304 answers, for pages, images, scripts and styles alike; of them, <strong>pages</strong> leave out images, scripts and styles. A page that answers 200 with an error or login screen still counts as successful. <strong>Redirected</strong> means a 3xx answer.</p>
 ${coverage}
 </details>`;
 }
@@ -141,8 +183,8 @@ export async function crawlersCsv(db: D1Database, v: CrawlerView, now = Date.now
   const w = windowOf(v.days, now);
   const rows = await botDailyRows(db, v.site, w.from, w.to, CRAWLER_GROUPS[v.group].kinds);
   return [
-    ["Day (UTC)", "Crawler", "Operator", "Kind", "Visits", "Pages read", "Blocked", "Redirected", "Not found", "Fakes", "Address checked"],
-    ...rows.map((r) => [r.day, r.bot, r.operator, KIND_LABELS[r.kind] ?? r.kind, r.real, r.read, r.blocked, r.redirected, r.not_found, r.fake, r.checked ? "yes" : "no"]),
+    ["Day (UTC)", "Crawler", "Operator", "Kind", "Visits", "Verified", "Unverified", "Successful requests", "Stopped by Cloudflare", "Refused by site", "Redirected", "Not found", "Suspicious", "Address checked"],
+    ...rows.map((r) => [r.day, r.bot, r.operator, KIND_LABELS[r.kind] ?? r.kind, r.real, r.verified, r.real - r.verified, r.read, r.blocked, r.denied, r.redirected, r.not_found, r.fake, r.checked ? "yes" : "no"]),
   ];
 }
 
@@ -176,6 +218,6 @@ a{color:var(--accent)}.lede{color:var(--muted);max-width:80ch;margin:0 0 18px}.h
 table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;padding:9px 12px;border-bottom:1px solid var(--line);vertical-align:top}th{font-size:12.5px;color:var(--muted);font-weight:600}tr:last-child td{border-bottom:0}
 td a{word-break:break-all}.nil{color:var(--muted)}.pill{display:inline-block;padding:1px 8px;border-radius:999px;font-size:13px}.pill-off{background:var(--bad-soft);color:var(--bad)}
 .wkchart{display:grid;align-items:end;height:170px}.wkcol{display:flex;flex-direction:column;justify-content:flex-end;align-items:center;height:100%;min-width:0}
-.bar{display:block;width:100%;background:var(--bar);border-radius:3px 3px 0 0;min-height:2px}.bar.zero{background:var(--line)}.wk{font-size:10.5px;color:var(--muted);white-space:nowrap;height:16px;margin-top:4px}
+.bar{display:block;width:100%;background:var(--bar);border-radius:3px 3px 0 0;min-height:2px}.bar.zero{background:var(--line)}.bar.gap{background:repeating-linear-gradient(135deg,var(--line) 0 3px,transparent 3px 7px);opacity:.7}.wk{font-size:10.5px;color:var(--muted);white-space:nowrap;height:16px;margin-top:4px}
 @media (max-width:700px){thead{display:none}table,tbody,tr,td{display:block}tr{border-bottom:1px solid var(--line);padding:6px 0}td{border:0;padding:4px 12px}td::before{content:attr(data-label);display:block;font-size:11.5px;color:var(--muted)}}
 `;

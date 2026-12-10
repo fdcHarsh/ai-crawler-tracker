@@ -10,8 +10,8 @@ const env = (more: Partial<Env> = {}): Env => ({ DB: sqliteD1().d1, SITES, DASHB
 
 describe("parseSites", () => {
   it("reads a list or its JSON, with the default token name", () => {
-    expect(parseSites(SITES)).toEqual([{ site: "example.com", zone: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", token: "CF_ANALYTICS_TOKEN" }]);
-    expect(parseSites(JSON.stringify([{ host: "Example.ORG", zone: "B".repeat(32), token: "OTHER" }]))).toEqual([{ site: "example.org", zone: "b".repeat(32), token: "OTHER" }]);
+    expect(parseSites(SITES)).toEqual([{ site: "example.com", zone: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", token: "CF_ANALYTICS_TOKEN", hosts: null }]);
+    expect(parseSites(JSON.stringify([{ host: "Example.ORG", zone: "B".repeat(32), token: "OTHER", hosts: ["Example.org", "www.example.org"] }]))).toEqual([{ site: "example.org", zone: "b".repeat(32), token: "OTHER", hosts: ["example.org", "www.example.org"] }]);
   });
 
   it("refuses settings that cannot work", () => {
@@ -21,6 +21,11 @@ describe("parseSites", () => {
     expect(() => parseSites([{ host: "https://example.com/", zone: "a".repeat(32) }])).toThrow(/host name/);
     expect(() => parseSites([{ host: "example.com", zone: "a".repeat(32), token: "bad name" }])).toThrow(/Worker secret/);
     expect(() => parseSites([...SITES, ...SITES])).toThrow(/twice/);
+    // Two sites on one zone must split its hosts between them.
+    const z = "c".repeat(32);
+    expect(() => parseSites([{ host: "a.example.com", zone: z }, { host: "b.example.com", zone: z }])).toThrow(/share a zone/);
+    expect(() => parseSites([{ host: "a.example.com", zone: z, hosts: ["a.example.com"] }, { host: "b.example.com", zone: z, hosts: ["a.example.com"] }])).toThrow(/both list/);
+    expect(parseSites([{ host: "a.example.com", zone: z, hosts: ["a.example.com"] }, { host: "b.example.com", zone: z, hosts: ["b.example.com"] }])).toHaveLength(2);
   });
 });
 
@@ -34,9 +39,19 @@ describe("guard", () => {
     expect(await guard(req(basic("s3cret pass")), env())).toBeNull();
   });
 
-  it("stays locked with no password unless told another guard is in front", async () => {
+  it("stays locked with no sign-in set, and no longer accepts DASHBOARD_PUBLIC", async () => {
     expect((await guard(req(), env({ DASHBOARD_PASSWORD: undefined })))?.status).toBe(503);
-    expect(await guard(req(), env({ DASHBOARD_PASSWORD: undefined, DASHBOARD_PUBLIC: "true" }))).toBeNull();
+    const res = await guard(req(), env({ DASHBOARD_PASSWORD: undefined, DASHBOARD_PUBLIC: "true" }));
+    expect(res?.status).toBe(503);
+    expect(await res!.text()).toContain("no longer supported");
+  });
+
+  it("slows password guessing when a rate limiter is bound", async () => {
+    let n = 0;
+    const AUTH_LIMITER = { limit: async () => ({ success: ++n <= 2 }) } as unknown as RateLimit;
+    expect((await guard(req(basic("wrong")), env({ AUTH_LIMITER })))?.status).toBe(401);
+    expect((await guard(req(basic("wrong")), env({ AUTH_LIMITER })))?.status).toBe(401);
+    expect((await guard(req(basic("s3cret pass")), env({ AUTH_LIMITER })))?.status).toBe(429);
   });
 });
 

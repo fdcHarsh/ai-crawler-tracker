@@ -57,21 +57,18 @@ export function classify(ua: string | null | undefined): Bot | null {
   return { name: `Other: ${name}`, operator: "", kind: "other" };
 }
 
-// Paths only scanners ask for: secret files and server internals.
-const PROBE = new RegExp(
-  [
-    "(^|/|%2f)\\.(env|git|aws|docker|vercel|netlify|terraform|firebaserc|amplifyrc|dev\\.vars|bashrc|ssh|npmrc|htpasswd)",
-    "\\.env\\b|env\\.|wp-config|\\.(key|pem|bak|old|sql|tfstate)$|secret|credential|service-account|sa\\.json|gc-service",
-    "actuator|/proc/|phpinfo|info\\.php|docker-compose|compose\\.ya?ml|fly\\.toml|railway\\.toml|vercel\\.json|nuxt\\.config",
-    "local_settings|settings\\.py|settings\\.local|/debug/|_profiler|telescope|graphql|/v1/auth|jwks|lookup-self|litellm",
-    "nacos|userfiles|fileview|\\.\\./|\\.\\.\\.\\.|config\\.(json|toml|ya?ml|php|js)|/config/|/conf/|prerender-manifest",
-    "required-server-files|private-key|/api/(v\\d/)?(config|env|account|console|system)|openapi\\.json|_payload\\.json",
-    "/wp-json|/wp-admin|/wp-login|xmlrpc|cgi-bin|/admin%2f|supabase|prisma|firebase|\\.ya?ml$|\\.toml$",
-  ].join("|"),
-  "i",
-);
+// Paths only scanners ask for: secret files and server internals (the
+// "probes" list in known-bots.json, shared with tools/). Narrow on purpose:
+// a page whose address merely mentions a word such as "supabase" is not one.
+// Only the first probeMaxPath characters are checked, and a mark at the cut
+// keeps rules that end in $ from matching there.
+const PROBES: RegExp[] = (list.probes as string[]).map((p) => new RegExp(p, "i"));
+const PROBE_MAX_PATH = list.probeMaxPath as number;
 
-export const isProbe = (path: string): boolean => PROBE.test(path);
+export const isProbe = (path: string): boolean => {
+  const p = path.length > PROBE_MAX_PATH ? `${path.slice(0, PROBE_MAX_PATH)}\u0000` : path;
+  return PROBES.some((r) => r.test(p));
+};
 
 // Images, styles, scripts and fonts: counted, but not listed as pages.
 export const isAsset = (path: string): boolean => /\.(css|js|mjs|woff2?|ttf|ico|png|jpe?g|webp|avif|gif|svg|map)$/i.test(path) || path.startsWith("/_next/");
@@ -117,18 +114,23 @@ export function inNets(ip: string, nets: Net[]): boolean {
 }
 
 // Each operator's published list, read at most once a day (the fetch is
-// cached), and kept for the run. A list that can't be read leaves its
-// crawlers unchecked for that day rather than calling them fake.
+// cached), and kept for the run. A list that can't be read, or that reads
+// but holds no usable range, leaves its crawlers unverified for that day
+// rather than calling them suspicious.
 export async function loadNets(sources: string[], fetchImpl: typeof fetch = fetch): Promise<Map<string, Net[] | null>> {
   const out = new Map<string, Net[] | null>();
   await Promise.all(
     [...new Set(sources)].map(async (src) => {
-      if (!src.includes("://")) return out.set(src, [parseNet(src)].filter((n): n is Net => !!n));
+      if (!src.includes("://")) {
+        const n = parseNet(src);
+        return out.set(src, n ? [n] : null);
+      }
       try {
-        const res = await fetchImpl(src, { headers: { "user-agent": "ai-crawler-tracker" }, cf: { cacheTtl: 86400, cacheEverything: true } } as RequestInit);
+        const res = await fetchImpl(src, { headers: { "user-agent": "ai-crawler-tracker" }, signal: AbortSignal.timeout(10_000), cf: { cacheTtl: 86400, cacheEverything: true } } as RequestInit);
         if (!res.ok) return out.set(src, null);
         const data = (await res.json()) as { prefixes?: { ipv4Prefix?: string; ipv6Prefix?: string }[] };
-        out.set(src, (data.prefixes ?? []).map((p) => parseNet(p.ipv4Prefix ?? p.ipv6Prefix ?? "")).filter((n): n is Net => !!n));
+        const nets = (Array.isArray(data?.prefixes) ? data.prefixes : []).map((p) => parseNet(p?.ipv4Prefix ?? p?.ipv6Prefix ?? "")).filter((n): n is Net => !!n);
+        out.set(src, nets.length ? nets : null);
       } catch {
         out.set(src, null);
       }
