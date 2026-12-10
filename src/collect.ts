@@ -60,21 +60,40 @@ const ADDED = [
   ["denied", "ALTER TABLE bot_daily ADD COLUMN denied INTEGER NOT NULL DEFAULT 0"],
 ] as const;
 
-const ready = new WeakSet<D1Database>();
+const ready = new WeakMap<D1Database, Promise<void>>();
 
 // Creates or brings up to date the tables, once per database per isolate.
-export async function ensureSchema(db: D1Database): Promise<void> {
-  if (ready.has(db)) return;
+// Callers that arrive together (the dashboard's parallel queries) share one
+// run; a failed run is tried again by the next caller.
+export function ensureSchema(db: D1Database): Promise<void> {
+  let p = ready.get(db);
+  if (!p) {
+    p = upgrade(db).catch((e) => {
+      ready.delete(db);
+      throw e;
+    });
+    ready.set(db, p);
+  }
+  return p;
+}
+
+async function upgrade(db: D1Database): Promise<void> {
   await db.batch(SCHEMA.map((sql) => db.prepare(sql)));
   const cols = await db.prepare("PRAGMA table_info(bot_daily)").all<{ name: string }>();
   const have = new Set((cols.results ?? []).map((c) => c.name));
   const missing = ADDED.filter(([c]) => !have.has(c));
-  if (missing.length) {
-    // Days Cloudflare still holds are read again, so they get the new
-    // columns; older days keep zeros there.
-    await db.batch([...missing.map(([, sql]) => db.prepare(sql)), db.prepare("DELETE FROM bot_runs WHERE day >= date('now', '-31 days')")]);
+  if (!missing.length) return;
+  for (const [, sql] of missing) {
+    try {
+      await db.prepare(sql).run();
+    } catch (e) {
+      // Another isolate added it first.
+      if (!/duplicate column/i.test(String(e))) throw e;
+    }
   }
-  ready.add(db);
+  // Days Cloudflare still holds are read again, so they get the new
+  // columns; older days keep zeros there.
+  await db.prepare("DELETE FROM bot_runs WHERE day >= date('now', '-31 days')").run();
 }
 
 const dayOf = (ms: number) => new Date(ms).toISOString().slice(0, 10);

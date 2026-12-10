@@ -163,3 +163,12 @@ describe("coverage", () => {
     expect(cover.collected.length).toBe(29);
   });
 });
+
+describe("schema upgrade, at once", () => {
+  it("upgrades once when many queries arrive together", async () => {
+    const { d1, db } = sqliteD1();
+    db.exec("CREATE TABLE bot_daily (site TEXT NOT NULL, day TEXT NOT NULL, bot TEXT NOT NULL, operator TEXT NOT NULL, kind TEXT NOT NULL, checked INTEGER NOT NULL, requests INTEGER NOT NULL, real INTEGER NOT NULL, read INTEGER NOT NULL, blocked INTEGER NOT NULL, redirected INTEGER NOT NULL, not_found INTEGER NOT NULL, fake INTEGER NOT NULL, PRIMARY KEY (site, day, bot)) WITHOUT ROWID");
+    const v = crawlerView(new URL("https://t.example/?days=30"), ["example.com"]);
+    await expect(Promise.all([crawlersBody(d1, v, true), crawlersBody(d1, v, true)])).resolves.toHaveLength(2);
+  });
+});
