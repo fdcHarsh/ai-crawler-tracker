@@ -421,12 +421,15 @@ export type BotDay = { day: string; real: number; read: number; blocked: number;
 export type BotPage = { path: string; read: number; blocked: number; other: number; bots: string };
 
 const kindsIn = (kinds: readonly BotKind[]) => kinds.map((k) => `'${k.replace(/[^a-z-]/g, "")}'`).join(",");
+// Only days marked read count: a day whose write was cut short has some
+// lines but no mark, and is left out of counts as it is of coverage.
+const marked = (t: string) => `EXISTS (SELECT 1 FROM bot_runs r WHERE r.site = ${t}.site AND r.day = ${t}.day)`;
 
 export async function botTotals(db: D1Database, site: BotSite, from: string, to: string, kinds: readonly BotKind[]): Promise<BotTotal[]> {
   await ensureSchema(db);
   const r = await db
     .prepare(
-      `SELECT bot, MAX(operator) AS operator, MAX(kind) AS kind, MIN(checked) AS checked, SUM(requests) AS requests, SUM(verified) AS verified, SUM(real) AS real, SUM(read) AS read, SUM(blocked) AS blocked, SUM(denied) AS denied, SUM(redirected) AS redirected, SUM(not_found) AS not_found, SUM(fake) AS fake FROM bot_daily WHERE site = ?1 AND day >= ?2 AND day <= ?3 AND kind IN (${kindsIn(kinds)}) GROUP BY bot ORDER BY real DESC, requests DESC`,
+      `SELECT bot, MAX(operator) AS operator, MAX(kind) AS kind, MIN(checked) AS checked, SUM(requests) AS requests, SUM(verified) AS verified, SUM(real) AS real, SUM(read) AS read, SUM(blocked) AS blocked, SUM(denied) AS denied, SUM(redirected) AS redirected, SUM(not_found) AS not_found, SUM(fake) AS fake FROM bot_daily WHERE site = ?1 AND day >= ?2 AND day <= ?3 AND kind IN (${kindsIn(kinds)}) AND ${marked("bot_daily")} GROUP BY bot ORDER BY real DESC, requests DESC`,
     )
     .bind(site, from, to)
     .all<BotTotal>();
@@ -436,7 +439,7 @@ export async function botTotals(db: D1Database, site: BotSite, from: string, to:
 export async function botDays(db: D1Database, site: BotSite, from: string, to: string, kinds: readonly BotKind[]): Promise<BotDay[]> {
   await ensureSchema(db);
   const r = await db
-    .prepare(`SELECT day, SUM(real) AS real, SUM(read) AS read, SUM(blocked) AS blocked, SUM(fake) AS fake FROM bot_daily WHERE site = ?1 AND day >= ?2 AND day <= ?3 AND kind IN (${kindsIn(kinds)}) GROUP BY day ORDER BY day`)
+    .prepare(`SELECT day, SUM(real) AS real, SUM(read) AS read, SUM(blocked) AS blocked, SUM(fake) AS fake FROM bot_daily WHERE site = ?1 AND day >= ?2 AND day <= ?3 AND kind IN (${kindsIn(kinds)}) AND ${marked("bot_daily")} GROUP BY day ORDER BY day`)
     .bind(site, from, to)
     .all<BotDay>();
   return r.results ?? [];
@@ -447,7 +450,7 @@ export async function botPages(db: D1Database, site: BotSite, from: string, to: 
   const col = blocked ? "blocked" : "read";
   const r = await db
     .prepare(
-      `SELECT path, SUM(read) AS read, SUM(blocked) AS blocked, SUM(other) AS other, GROUP_CONCAT(DISTINCT CASE WHEN ${col} > 0 THEN bot END) AS bots FROM bot_pages WHERE site = ?1 AND day >= ?2 AND day <= ?3 AND kind IN (${kindsIn(kinds)}) AND path <> ?4 GROUP BY path HAVING SUM(${col}) > 0 ORDER BY SUM(${col}) DESC LIMIT ?5`,
+      `SELECT path, SUM(read) AS read, SUM(blocked) AS blocked, SUM(other) AS other, GROUP_CONCAT(DISTINCT CASE WHEN ${col} > 0 THEN bot END) AS bots FROM bot_pages WHERE site = ?1 AND day >= ?2 AND day <= ?3 AND kind IN (${kindsIn(kinds)}) AND path <> ?4 AND ${marked("bot_pages")} GROUP BY path HAVING SUM(${col}) > 0 ORDER BY SUM(${col}) DESC LIMIT ?5`,
     )
     .bind(site, from, to, ASSETS_PATH, limit)
     .all<BotPage>();
@@ -459,7 +462,7 @@ export async function botPages(db: D1Database, site: BotSite, from: string, to: 
 export async function botPagesRead(db: D1Database, site: BotSite, from: string, to: string, kinds: readonly BotKind[]): Promise<number> {
   await ensureSchema(db);
   const r = await db
-    .prepare(`SELECT SUM(read) AS n FROM bot_pages WHERE site = ?1 AND day >= ?2 AND day <= ?3 AND kind IN (${kindsIn(kinds)}) AND path <> ?4`)
+    .prepare(`SELECT SUM(read) AS n FROM bot_pages WHERE site = ?1 AND day >= ?2 AND day <= ?3 AND kind IN (${kindsIn(kinds)}) AND path <> ?4 AND ${marked("bot_pages")}`)
     .bind(site, from, to, ASSETS_PATH)
     .first<{ n: number | null }>();
   return r?.n ?? 0;
@@ -487,7 +490,7 @@ export async function botCoverage(db: D1Database, site: BotSite, from = "", to =
 // Every day's line per crawler of these kinds, for the CSV download.
 export async function botDailyRows(db: D1Database, site: BotSite, from: string, to: string, kinds: readonly BotKind[]): Promise<(BotTotal & { day: string })[]> {
   await ensureSchema(db);
-  const r = await db.prepare(`SELECT * FROM bot_daily WHERE site = ?1 AND day >= ?2 AND day <= ?3 AND kind IN (${kindsIn(kinds)}) ORDER BY day, real DESC`).bind(site, from, to).all<BotTotal & { day: string }>();
+  const r = await db.prepare(`SELECT * FROM bot_daily WHERE site = ?1 AND day >= ?2 AND day <= ?3 AND kind IN (${kindsIn(kinds)}) AND ${marked("bot_daily")} ORDER BY day, real DESC`).bind(site, from, to).all<BotTotal & { day: string }>();
   return r.results ?? [];
 }
 

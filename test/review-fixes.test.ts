@@ -338,3 +338,17 @@ describe("successful requests and pages", () => {
     expect((await crawlersBody(d1, v, true, now, 7)).value).toContain("including images, scripts and styles");
   });
 });
+
+describe("counts and coverage agree", () => {
+  it("leaves out a day whose write was cut short, as coverage does", async () => {
+    const { d1, db } = sqliteD1();
+    await ensureSchema(d1);
+    const ins = db.prepare("INSERT INTO bot_daily (site, day, bot, operator, kind, checked, requests, real, read, blocked, redirected, not_found, fake, verified, denied) VALUES ('example.com', ?, 'Meta-WebIndexer', 'Meta', 'ai-search', 0, 200, 200, 200, 0, 0, 0, 0, 0, 0)");
+    ins.run("2026-11-01");
+    ins.run("2026-11-02");
+    db.exec("INSERT INTO bot_runs (site, day, at, groups, truncated) VALUES ('example.com', '2026-11-01', 0, 1, 0)");
+    const rows = await botTotals(d1, "example.com", "2026-11-01", "2026-11-02", ["ai-search"]);
+    expect(rows[0].real).toBe(200);
+    expect((await botCoverage(d1, "example.com", "2026-11-01", "2026-11-02")).collected).toEqual(["2026-11-01"]);
+  });
+});

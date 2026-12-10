@@ -264,6 +264,7 @@ describe("collectBotVisits", () => {
   it("names only the crawlers that were refused a blocked page, and only readers for a read one", async () => {
     const { d1, db } = sqliteD1();
     await botPages(d1, "example.com", "2026-11-09", "2026-11-09", ["ai-search"], true);
+    db.exec("INSERT INTO bot_runs (site, day, at, groups, truncated) VALUES ('example.com', '2026-11-09', 0, 1, 0)");
     const ins = db.prepare("INSERT INTO bot_pages (site, day, bot, kind, path, read, blocked, other) VALUES (?, '2026-11-09', ?, 'ai-search', '/p/', ?, ?, 0)");
     ins.run("example.com", "OAI-SearchBot", 5, 0);
     ins.run("example.com", "PerplexityBot", 0, 3);
