@@ -60,9 +60,15 @@ export function classify(ua: string | null | undefined): Bot | null {
 // Paths only scanners ask for: secret files and server internals (the
 // "probes" list in known-bots.json, shared with tools/). Narrow on purpose:
 // a page whose address merely mentions a word such as "supabase" is not one.
+// Only the first probeMaxPath characters are checked, and a mark at the cut
+// keeps rules that end in $ from matching there.
 const PROBES: RegExp[] = (list.probes as string[]).map((p) => new RegExp(p, "i"));
+const PROBE_MAX_PATH = list.probeMaxPath as number;
 
-export const isProbe = (path: string): boolean => PROBES.some((p) => p.test(path));
+export const isProbe = (path: string): boolean => {
+  const p = path.length > PROBE_MAX_PATH ? `${path.slice(0, PROBE_MAX_PATH)}\u0000` : path;
+  return PROBES.some((r) => r.test(p));
+};
 
 // Images, styles, scripts and fonts: counted, but not listed as pages.
 export const isAsset = (path: string): boolean => /\.(css|js|mjs|woff2?|ttf|ico|png|jpe?g|webp|avif|gif|svg|map)$/i.test(path) || path.startsWith("/_next/");

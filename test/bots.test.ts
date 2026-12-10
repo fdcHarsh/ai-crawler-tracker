@@ -41,8 +41,17 @@ describe("classify", () => {
   });
 
   it("tells scanner probes from pages", () => {
-    for (const p of ["/graphql", "/secrets.json", "/config/database.yml", "/.aws/credentials", "/.env", "/app/.env.production", "/settings%2F.env", "/wp-config.php.old", "/actuator/env", "/.git/HEAD", "/docker-compose.yaml"]) expect(isProbe(p), p).toBe(true);
-    for (const p of ["/blog/how-to-use-supabase/", "/blog/graphql-vs-rest/", "/docs/credentials-and-secrets/", "/openapi.json", "/wp-json/wp/v2/posts", "/guides/firebase-hosting/", "/", "/blog/tax-update-october-2026/", "/services/transfer-pricing/", "/wp-content/uploads/2025/06/annual-report-2024.pdf", "/robots.txt", "/sitemap.xml"]) expect(isProbe(p), p).toBe(false);
+    for (const p of ["/graphql", "/secrets.json", "/config/database.yml", "/.aws/credentials", "/.env", "/app/.env.production", "/settings%2F.env", "/wp-config.php.old", "/actuator/env", "/.git/HEAD", "/docker-compose.yaml", "/private_key.pem", "/keys/private-key", "/id_private_key.json"]) expect(isProbe(p), p).toBe(true);
+    for (const p of ["/blog/how-to-use-supabase/", "/blog/graphql-vs-rest/", "/docs/credentials-and-secrets/", "/openapi.json", "/wp-json/wp/v2/posts", "/guides/firebase-hosting/", "/", "/blog/tax-update-october-2026/", "/services/transfer-pricing/", "/wp-content/uploads/2025/06/annual-report-2024.pdf", "/robots.txt", "/sitemap.xml", "/docs/private_key_rotation/", "/docs/private-key-handling"]) expect(isProbe(p), p).toBe(false);
+  });
+
+  it("stays quick on very long paths, and does not match at the cut", () => {
+    const t0 = performance.now();
+    for (const p of ["/" + ".env".repeat(4000) + "/", "/" + ".env.x".repeat(3000) + "/", "/" + "a".repeat(20_000) + ".env"]) isProbe(p);
+    expect(performance.now() - t0).toBeLessThan(50);
+    // Cut right after ".env": not a probe, because the path goes on.
+    expect(isProbe("/" + "a".repeat(295) + ".env" + "-guide/")).toBe(false);
+    expect(isProbe("/.env" + "/x".repeat(500))).toBe(true);
   });
 
   it("matches IPv4 and IPv6 ranges", () => {

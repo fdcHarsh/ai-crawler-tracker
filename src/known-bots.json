@@ -80,7 +80,8 @@
     {"name": "Microsoft Teams / Office", "match": "SkypeUriPreview", "operator": "Microsoft", "kind": "preview"}
   ],
   "generic": ["bot", "crawl", "spider", "indexer", "fetcher"],
-  "_about_probes": "Paths only scanners ask for (secret files, server internals), as regular expressions matched against the request path with case ignored. A crawler that cannot be verified by address and asks for one of these is counted as suspicious. Keep them narrow: they should match file names and endpoints, not words that can appear in ordinary page addresses.",
+  "_about_probes": "Paths only scanners ask for (secret files, server internals), as regular expressions matched against the request path with case ignored. A crawler that cannot be verified by address and asks for one of these is counted as suspicious. Keep them narrow: they should match file names and endpoints, not words that can appear in ordinary page addresses. Only the first probeMaxPath characters of a path are checked, with a mark at the cut so that rules ending in $ do not match there: some rules take time that grows with the square of the length.",
+  "probeMaxPath": 300,
   "probes": [
     "(^|/|%2f)\\.(env|git|aws|docker|vercel|netlify|terraform|firebaserc|amplifyrc|dev\\.vars|bashrc|ssh|npmrc|htpasswd|svn|hg|ds_store)(\\.[\\w-]+)*(/|$)",
     "(^|/|%2f)[\\w.-]*\\.env(\\.[\\w-]+)*$",
@@ -106,7 +107,7 @@
     "(^|/)(config|conf)/[\\w.-]+\\.(json|ya?ml|php|ini|xml|toml|js)$",
     "(^|/)config\\.(json|toml|ya?ml|php|js)$",
     "(^|/)(prerender-manifest|required-server-files)\\.json$",
-    "private[-_]key",
+    "(^|/)[\\w.-]*private[-_]key(\\.[\\w-]+)?$",
     "(^|/)api/(v\\d/)?(config|env)(/|$)",
     "(^|/)(wp-login\\.php|xmlrpc\\.php|wp-admin/)",
     "(^|/)cgi-bin/",

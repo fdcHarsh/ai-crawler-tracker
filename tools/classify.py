@@ -63,7 +63,13 @@ def from_operator(bot, ip):
 
 # Paths only scanners ask for (secret files, server internals): the "probes"
 # list in known-bots.json, the same one the Worker uses.
+# Only the first probeMaxPath characters are checked, and a mark at the cut
+# keeps rules that end in $ from matching there.
 PROBES = [re.compile(p, re.I) for p in LIST["probes"]]
+PROBE_MAX_PATH = LIST["probeMaxPath"]
 
 def is_probe(path):
-    return any(p.search(path or "") for p in PROBES)
+    path = path or ""
+    if len(path) > PROBE_MAX_PATH:
+        path = path[:PROBE_MAX_PATH] + "\x00"
+    return any(p.search(path) for p in PROBES)

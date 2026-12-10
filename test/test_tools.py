@@ -11,6 +11,10 @@ class Tools(unittest.TestCase):
         self.assertTrue(classify.is_probe("/graphql"))
         self.assertFalse(classify.is_probe("/blog/how-to-use-supabase/"))
         self.assertFalse(classify.is_probe("/docs/credentials-and-secrets/"))
+        self.assertFalse(classify.is_probe("/docs/private_key_rotation/"))
+        self.assertTrue(classify.is_probe("/private_key.pem"))
+        self.assertFalse(classify.is_probe("/" + "a" * 295 + ".env-guide/"))
+        self.assertTrue(classify.is_probe("/.env" + "/x" * 500))
 
     def test_unreadable_list_is_unknown(self):
         classify._nets["https://example.invalid/empty.json"] = None
