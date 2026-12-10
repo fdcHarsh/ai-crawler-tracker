@@ -29,6 +29,7 @@ export type BotSite = string;
 export type BotsEnv = Record<string, unknown>;
 
 const DAY_MS = 86_400_000;
+const HOUR_MS = 3_600_000;
 // Cloudflare answers for about the last month; the oldest whole day read.
 export const BACK_DAYS = 30;
 // A day is read an hour after it ends, once Cloudflare has all of it.
@@ -296,13 +297,14 @@ function statements(db: D1Database, site: BotSite, day: string, r: DayResult, at
   return out;
 }
 
-export type CollectResult = { read: string[]; skipped: string[] };
+// `waiting`: sites left for a later run because this run's calls ran out.
+export type CollectResult = { read: string[]; skipped: string[]; waiting: string[] };
 
 // Run by the hourly cron. Reads up to `daysPerRun` missing days per site,
-// within one budget of Cloudflare calls shared by all sites.
+// within one budget of Cloudflare calls (`callsPerRun`) for all sites.
 export async function collectBotVisits(sites: readonly Site[], env: BotsEnv, db: D1Database, now: number, fetchImpl: typeof fetch = fetch, limits: Limits = DEFAULT_LIMITS): Promise<CollectResult> {
   await ensureSchema(db);
-  const result: CollectResult = { read: [], skipped: [] };
+  const result: CollectResult = { read: [], skipped: [], waiting: [] };
   const wanted = daysToRead(now);
   let nets: Awaited<ReturnType<typeof loadNets>> | null = null;
   const failed: string[] = [];
@@ -311,15 +313,32 @@ export async function collectBotVisits(sites: readonly Site[], env: BotsEnv, db:
     if (!ok) result.skipped.push(`${s.site} (no ${s.token})`);
     return ok;
   });
-  // Each site gets an equal share, so one busy site cannot use up another's.
+  // One budget for the whole run. Each site gets an equal share of it, so
+  // one busy site cannot use up another's, but never more than is left: with
+  // more sites than the budget can give two calls each (a day's least), the
+  // sites past it wait, and each hour starts where the last one stopped, so
+  // every site gets its turn.
   const share = Math.max(2, Math.floor(limits.callsPerRun / Math.max(1, keyed.length)));
-  for (const s of keyed) {
+  const perRun = Math.max(1, Math.floor(limits.callsPerRun / share));
+  let used = 0;
+  const first = keyed.length ? (Math.floor(now / HOUR_MS) * perRun) % keyed.length : 0;
+  for (const s of [...keyed.slice(first), ...keyed.slice(0, first)]) {
+    const left = limits.callsPerRun - used;
+    if (left < 2) {
+      result.waiting.push(s.site);
+      continue;
+    }
+    const limit = Math.min(share, left);
+    // Cut a day short only with a full share: with less, it waits for a run
+    // that can read it in full.
+    const budget: Budget = { calls: 0, limit, mayCut: true, keep: 0 };
     // One site's token failing does not stop the other sites' days.
     try {
-      await collectSite(s, env[s.token] as string, db, wanted, now, fetchImpl, { calls: 0, limit: share, mayCut: true, keep: 0 }, async () => (nets ??= await loadNets(ALL_SOURCES, fetchImpl)), result, limits);
+      await collectSite(s, env[s.token] as string, db, wanted, now, fetchImpl, budget, limit === share, async () => (nets ??= await loadNets(ALL_SOURCES, fetchImpl)), result, limits);
     } catch (e) {
       failed.push(`${s.site}: ${String(e).slice(0, 200)}`);
     }
+    used += budget.calls;
   }
   const cutoff = dayOf(now - limits.pagesKeepDays * DAY_MS);
   await db.prepare("DELETE FROM bot_pages WHERE day < ?1").bind(cutoff).run();
@@ -328,14 +347,14 @@ export async function collectBotVisits(sites: readonly Site[], env: BotsEnv, db:
   return result;
 }
 
-async function collectSite(s: Site, token: string, db: D1Database, wanted: string[], now: number, fetchImpl: typeof fetch, budget: Budget, getNets: () => Promise<Awaited<ReturnType<typeof loadNets>>>, result: CollectResult, limits: Limits): Promise<void> {
+async function collectSite(s: Site, token: string, db: D1Database, wanted: string[], now: number, fetchImpl: typeof fetch, budget: Budget, fullShare: boolean, getNets: () => Promise<Awaited<ReturnType<typeof loadNets>>>, result: CollectResult, limits: Limits): Promise<void> {
   const rows = await db.prepare("SELECT day FROM bot_runs WHERE site = ?1 AND day >= ?2").bind(s.site, wanted[0] ?? "9999").all<{ day: string }>();
   const done = new Set((rows.results ?? []).map((r) => r.day));
   const missing = wanted.filter((d) => !done.has(d)).slice(0, limits.daysPerRun);
   if (!missing.length) return;
   const nets = await getNets();
   for (const [i, day] of missing.entries()) {
-    budget.mayCut = i === 0;
+    budget.mayCut = i === 0 && fullShare;
     let r: DayResult;
     try {
       r = await readDay(token, s, day, nets, fetchImpl, budget);

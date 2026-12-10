@@ -113,6 +113,21 @@ describe("collecting", () => {
     for (const z of ["a", "b", "c"]) expect(log.filter((v) => v.zone === z.repeat(32)).length).toBeLessThanOrEqual(10);
   });
 
+  it("keeps to the run's budget with more sites than it can give two calls each, and turns which go first", async () => {
+    const log: { zone: string; filter: Record<string, unknown> }[] = [];
+    const hex = (i: number) => i.toString(16).padStart(32, "0");
+    const sites = parseSites(Array.from({ length: 20 }, (_, i) => ({ host: `s${i}.example.com`, zone: hex(i) })));
+    const d1 = sqliteD1().d1;
+    const r = await collectBotVisits(sites, { CF_ANALYTICS_TOKEN: "t" }, d1, now, empty(log), { ...parseLimits({}), callsPerRun: 30 });
+    expect(log.length).toBeLessThanOrEqual(30);
+    expect(r.waiting).toHaveLength(5);
+    // The next hour starts with another site, so the ones left wait no longer than a few runs.
+    const r2 = await collectBotVisits(sites, { CF_ANALYTICS_TOKEN: "t" }, d1, now + 3_600_000, empty([]), { ...parseLimits({}), callsPerRun: 30 });
+    expect(r2.waiting).not.toEqual(r.waiting);
+    const served = new Set([...r.read, ...r2.read].map((x) => x.split(" ")[0]));
+    expect(served.size).toBe(20);
+  });
+
   it("rejects limits out of range", () => {
     expect(() => parseLimits({ MAX_ANALYTICS_CALLS_PER_RUN: "0" })).toThrow(/from 2/);
     expect(parseLimits({ DAYS_PER_RUN: "2", PAGES_KEEP_DAYS: "90" })).toMatchObject({ daysPerRun: 2, pagesKeepDays: 90 });

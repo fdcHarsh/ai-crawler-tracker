@@ -128,6 +128,6 @@ export default {
   fetch: (request: Request, env: Env) => handle(request, env),
   async scheduled(_event: ScheduledController, env: Env): Promise<void> {
     const r = await collectBotVisits(parseSites(env.SITES), env, env.DB, Date.now(), fetch, parseLimits(env));
-    console.log(JSON.stringify({ read: r.read, skipped: r.skipped }));
+    console.log(JSON.stringify({ read: r.read, skipped: r.skipped, waiting: r.waiting }));
   },
 } satisfies ExportedHandler<Env>;
