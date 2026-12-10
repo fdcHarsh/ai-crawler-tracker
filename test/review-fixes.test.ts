@@ -130,12 +130,16 @@ describe("schema upgrade", () => {
     db.prepare("INSERT INTO bot_daily VALUES ('example.com', ?, 'GPTBot', 'OpenAI', 'ai-training', 1, 9, 9, 9, 9, 0, 0, 0)").run(recent);
     db.exec("CREATE TABLE bot_pages (site TEXT NOT NULL, day TEXT NOT NULL, bot TEXT NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL, read INTEGER NOT NULL, blocked INTEGER NOT NULL, other INTEGER NOT NULL, PRIMARY KEY (site, day, bot, path)) WITHOUT ROWID");
     db.prepare("INSERT INTO bot_pages VALUES ('example.com', ?, 'GPTBot', 'ai-training', '/', 0, 9, 0)").run(recent);
+    // 31 days back is past what the collector reads again: it stays.
+    const kept = new Date(Date.now() - 31 * 86_400_000).toISOString().slice(0, 10);
+    db.prepare("INSERT INTO bot_runs VALUES ('example.com', ?, 0, 1, 0)").run(kept);
+    db.prepare("INSERT INTO bot_daily VALUES ('example.com', ?, 'GPTBot', 'OpenAI', 'ai-training', 1, 7, 7, 7, 0, 0, 0, 0)").run(kept);
     await ensureSchema(d1);
     // Days Cloudflare still has are read again for the new columns, and
     // their old figures go until then, so they show as gaps, not as counts.
     const days = (t: string) => db.prepare(`SELECT day FROM ${t}`).all().map((r) => (r as { day: string }).day);
-    expect(days("bot_runs")).toEqual(["2020-01-01"]);
-    expect(days("bot_daily")).toEqual(["2020-01-01"]);
+    expect(days("bot_runs")).toEqual(["2020-01-01", kept]);
+    expect(days("bot_daily")).toEqual(["2020-01-01", kept]);
     expect(days("bot_pages")).toEqual([]);
     const rows = await botTotals(d1, "example.com", "2020-01-01", "2020-01-01", ["ai-training"]);
     expect(rows[0]).toMatchObject({ bot: "GPTBot", real: 5, verified: 0, denied: 0 });

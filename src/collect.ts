@@ -95,8 +95,10 @@ async function upgrade(db: D1Database): Promise<void> {
   // columns; older days keep zeros there. Their old rows go too, in one
   // step, so the page counts them as not yet collected (a gap) rather than
   // adding up old figures against fewer collected days.
-  const recent = "WHERE day >= date('now', '-31 days')";
-  await db.batch(["bot_daily", "bot_pages", "bot_runs"].map((t) => db.prepare(`DELETE FROM ${t} ${recent}`)));
+  // Only days the collector will read again: older rows stay as they are.
+  const from = daysToRead(Date.now())[0];
+  if (!from) return;
+  await db.batch(["bot_daily", "bot_pages", "bot_runs"].map((t) => db.prepare(`DELETE FROM ${t} WHERE day >= ?`).bind(from)));
 }
 
 const dayOf = (ms: number) => new Date(ms).toISOString().slice(0, 10);
