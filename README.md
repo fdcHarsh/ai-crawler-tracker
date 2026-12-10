@@ -136,7 +136,9 @@ Check the Worker's logs after the first few runs. See Cloudflare's [Workers limi
 Pick one:
 
 - **Cloudflare Access (recommended).** Put an [Access application](https://developers.cloudflare.com/cloudflare-one/applications/) in front of the Worker, then set `ACCESS_TEAM_DOMAIN` (for example `yourteam.cloudflareaccess.com`) and `ACCESS_AUD` (the application's Audience tag, on its Overview page) in `wrangler.jsonc`. The Worker checks the Access token on every request (signature, issuer, audience and expiry), so a Worker address that Access does not cover, such as workers.dev or a preview URL, stays closed.
-- **Password.** Set the `DASHBOARD_PASSWORD` secret and sign in with any user name. Use a long random password. The `AUTH_LIMITER` binding in `wrangler.jsonc` limits sign-in tries to 10 a minute per address.
+- **Password.** Set the `DASHBOARD_PASSWORD` secret and sign in with any user name. Use a long random password.
+
+Either way, the `AUTH_LIMITER` binding in `wrangler.jsonc` limits requests that sign in (with a password or an Access token) to 10 a minute per address; raise its `limit` if several people share one address. Access keys are read again for an unknown key id at most once a minute, so made-up tokens cannot make the Worker fetch them over and over.
 
 With neither set, the dashboard stays locked. The page has no scripts and loads nothing from elsewhere, and its Content-Security-Policy forbids both. It is marked `noindex`.
 

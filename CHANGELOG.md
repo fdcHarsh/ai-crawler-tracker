@@ -13,7 +13,7 @@ Fixes from the first independent review. On upgrade, the days Cloudflare still h
 
 **Security**
 - `DASHBOARD_PUBLIC` is removed. Cloudflare Access sign-in is now checked by the Worker itself (`ACCESS_TEAM_DOMAIN` and `ACCESS_AUD`): the token's signature, issuer, audience and expiry. A Worker URL that Access does not cover stays closed.
-- Optional rate limit on password sign-in (`AUTH_LIMITER` binding, on in the default `wrangler.jsonc`).
+- Optional rate limit on sign-in, by password or Access token (`AUTH_LIMITER` binding, on in the default `wrangler.jsonc`). Access keys are read again for an unknown key id at most once a minute, and requests that arrive together share one read.
 
 **Robustness**
 - `hosts` per site, for a zone that serves more than one site; two sites on one zone must split its hosts.

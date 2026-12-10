@@ -21,7 +21,8 @@ export interface Env {
   ACCESS_TEAM_DOMAIN?: string;
   ACCESS_AUD?: string;
   DASHBOARD_PASSWORD?: string;
-  // Optional Workers rate limiting binding: slows password guessing.
+  // Optional Workers rate limiting binding: limits sign-in tries (password
+  // or Access token) per address.
   AUTH_LIMITER?: RateLimit;
   [secret: string]: unknown;
 }
@@ -51,14 +52,28 @@ async function sameSecret(a: string, b: string): Promise<boolean> {
   return diff === 0;
 }
 
+// With AUTH_LIMITER bound, sign-ins (a password or an Access token) are
+// limited per address: the answer to send when there were too many.
+async function tooMany(request: Request, env: Env): Promise<Response | null> {
+  if (!env.AUTH_LIMITER) return null;
+  const ip = request.headers.get("cf-connecting-ip") ?? "unknown";
+  const { success } = await env.AUTH_LIMITER.limit({ key: `auth:${ip}` });
+  return success ? null : message(429, "Too Many Tries", "Wait a minute and try again.", { "retry-after": "60" });
+}
+
 // null: let the request in; otherwise the answer to send.
 export async function guard(request: Request, env: Env, fetchImpl: typeof fetch = fetch): Promise<Response | null> {
   const team = typeof env.ACCESS_TEAM_DOMAIN === "string" ? env.ACCESS_TEAM_DOMAIN.trim() : "";
   const aud = typeof env.ACCESS_AUD === "string" ? env.ACCESS_AUD.trim() : "";
   if (team || aud) {
     if (!team || !aud) return message(500, "Check the Settings", "Cloudflare Access sign-in needs both ACCESS_TEAM_DOMAIN and ACCESS_AUD.");
+    const token = request.headers.get("cf-access-jwt-assertion");
+    if (token) {
+      const slow = await tooMany(request, env);
+      if (slow) return slow;
+    }
     try {
-      if ((await verifyAccess(request.headers.get("cf-access-jwt-assertion"), team, aud, fetchImpl)) !== null) return null;
+      if ((await verifyAccess(token, team, aud, fetchImpl)) !== null) return null;
     } catch (e) {
       console.error("Access check failed", String(e).slice(0, 200));
       return message(503, "Sign-in Unavailable", "The Cloudflare Access keys could not be read. Try again in a minute.");
@@ -82,11 +97,8 @@ export async function guard(request: Request, env: Env, fetchImpl: typeof fetch 
     }
   }
   if (given) {
-    if (env.AUTH_LIMITER) {
-      const ip = request.headers.get("cf-connecting-ip") ?? "unknown";
-      const { success } = await env.AUTH_LIMITER.limit({ key: `auth:${ip}` });
-      if (!success) return message(429, "Too Many Tries", "Wait a minute and try again.", { "retry-after": "60" });
-    }
+    const slow = await tooMany(request, env);
+    if (slow) return slow;
     if (await sameSecret(given, password)) return null;
   }
   return message(401, "Sign In", "This dashboard needs its password.", { "www-authenticate": 'Basic realm="AI crawler tracker", charset="UTF-8"' });

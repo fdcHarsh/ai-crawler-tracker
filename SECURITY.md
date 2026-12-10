@@ -15,5 +15,5 @@ Out of scope: Cloudflare's own services, and deployments that changed the code o
 ## How it is meant to be deployed
 
 - Use a Cloudflare API token with **Zone, Analytics, Read** only, for only the zones you track.
-- Protect the dashboard with Cloudflare Access (`ACCESS_TEAM_DOMAIN` and `ACCESS_AUD`, which the Worker checks on every request) or a long `DASHBOARD_PASSWORD`. Keep the `AUTH_LIMITER` rate limit binding in place for password sign-in.
+- Protect the dashboard with Cloudflare Access (`ACCESS_TEAM_DOMAIN` and `ACCESS_AUD`, which the Worker checks on every request) or a long `DASHBOARD_PASSWORD`. Keep the `AUTH_LIMITER` rate limit binding in place: it limits sign-in by password and by Access token.
 - Keep secrets in Worker secrets (`wrangler secret put`), never in `wrangler.jsonc` or the repository.

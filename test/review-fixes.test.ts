@@ -284,3 +284,31 @@ describe("days read again", () => {
     expect(compareOf(30, 30, 30, 24, 24).ok).toBe(true);
   });
 });
+
+describe("Access keys under made-up tokens", () => {
+  it("reads the keys again at most once a minute, and once for requests that arrive together", async () => {
+    const f = await accessFixture();
+    let calls = 0;
+    const certs = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls++;
+      return f.fetchImpl(String(input).replace("throttle", "myteam"), init);
+    }) as typeof fetch;
+    const now = Date.parse("2026-12-10T12:00:00Z");
+    const claims = { iss: "https://throttle.cloudflareaccess.com", aud: ["aud-tag"], exp: now / 1000 + 600 };
+    const forged = await Promise.all(Array.from({ length: 20 }, (_, i) => f.sign(claims, `made-up-${i}`)));
+    const results = await Promise.all(forged.map((t) => verifyAccess(t, "throttle", "aud-tag", certs, now)));
+    expect(results.every((r) => r === null)).toBe(true);
+    expect(calls).toBeLessThanOrEqual(2);
+    for (const t of forged) await verifyAccess(t, "throttle", "aud-tag", certs, now + 30_000);
+    expect(calls).toBeLessThanOrEqual(2);
+    await verifyAccess(forged[0], "throttle", "aud-tag", certs, now + 61_000);
+    expect(calls).toBeLessThanOrEqual(3);
+  });
+
+  it("limits Access sign-in tries per address when a limiter is bound", async () => {
+    const f = await accessFixture();
+    const env = { DB: sqliteD1().d1, SITES: [], ACCESS_TEAM_DOMAIN: "myteam", ACCESS_AUD: "aud-tag", AUTH_LIMITER: { limit: async () => ({ success: false }) } } as unknown as Env;
+    const req = new Request("https://t.example/", { headers: { "cf-access-jwt-assertion": "a.b.c" } });
+    expect((await guard(req, env, f.fetchImpl))?.status).toBe(429);
+  });
+});

@@ -9,6 +9,11 @@ type Keys = { at: number; keys: Jwk[] };
 
 const cache = new Map<string, Keys>();
 const KEYS_TTL_MS = 60 * 60 * 1000;
+// An unknown key id makes the keys be read again, but at most this often per
+// team: a stream of made-up tokens cannot turn into a stream of fetches.
+const REFRESH_GAP_MS = 60 * 1000;
+const lastRefresh = new Map<string, number>();
+const reading = new Map<string, Promise<Jwk[]>>();
 
 const b64url = (s: string): Uint8Array => {
   const b = atob(s.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(s.length / 4) * 4, "="));
@@ -28,12 +33,20 @@ export function teamOrigin(team: string): string {
 async function keysFor(origin: string, fetchImpl: typeof fetch, now: number, refresh = false): Promise<Jwk[]> {
   const hit = cache.get(origin);
   if (hit && !refresh && now - hit.at < KEYS_TTL_MS) return hit.keys;
-  const res = await fetchImpl(`${origin}/cdn-cgi/access/certs`, { signal: AbortSignal.timeout(10_000) });
-  if (!res.ok) throw new Error(`Access keys: ${res.status}`);
-  const body = (await res.json()) as { keys?: Jwk[] };
-  const keys = Array.isArray(body.keys) ? body.keys : [];
-  cache.set(origin, { at: now, keys });
-  return keys;
+  // Requests that arrive together share one read.
+  let p = reading.get(origin);
+  if (!p) {
+    p = (async () => {
+      const res = await fetchImpl(`${origin}/cdn-cgi/access/certs`, { signal: AbortSignal.timeout(10_000) });
+      if (!res.ok) throw new Error(`Access keys: ${res.status}`);
+      const body = (await res.json()) as { keys?: Jwk[] };
+      const keys = Array.isArray(body.keys) ? body.keys : [];
+      cache.set(origin, { at: now, keys });
+      return keys;
+    })().finally(() => reading.delete(origin));
+    reading.set(origin, p);
+  }
+  return p;
 }
 
 // The signed-in email (or "" when the token carries none), or null when the
@@ -60,8 +73,10 @@ export async function verifyAccess(token: string | null, team: string, aud: stri
   if (typeof claims.nbf === "number" && claims.nbf > sec + 60) return null;
   let keys = await keysFor(origin, fetchImpl, now);
   let jwk = keys.find((k) => k.kid === head.kid);
-  // Access rotates its keys: an unknown kid means read them again once.
-  if (!jwk) {
+  // Access rotates its keys: an unknown kid means read them again, at most
+  // once every REFRESH_GAP_MS.
+  if (!jwk && now - (lastRefresh.get(origin) ?? -Infinity) >= REFRESH_GAP_MS) {
+    lastRefresh.set(origin, now);
     keys = await keysFor(origin, fetchImpl, now, true);
     jwk = keys.find((k) => k.kid === head.kid);
   }
